@@ -124,6 +124,7 @@ exports.fabrics = {
       latest_sam,
       vendors,
       garment_category,
+      hsn_code,
     } = req.body;
     try {
       let finalCode = code;
@@ -172,6 +173,7 @@ exports.fabrics = {
                 : 0,
             vendors: vendors || [],
             garment_category: garment_category || null,
+            hsn_code: hsn_code || null,
           },
         ])
         .select()
@@ -199,6 +201,7 @@ exports.fabrics = {
       latest_sam,
       vendors,
       garment_category,
+      hsn_code,
     } = req.body;
     try {
       // Standard fabric format: Garmenttype - BrandQualityShade(width)
@@ -237,6 +240,7 @@ exports.fabrics = {
               : 0,
           vendors: vendors || [],
           garment_category: garment_category || null,
+          ...(hsn_code !== undefined ? { hsn_code: hsn_code || null } : {}),
         })
         .eq("id", id)
         .select()
@@ -1747,6 +1751,7 @@ exports.purchaseOrders = {
             unit_price: parseFloat(item.unit_price || 0),
             status: "Pending",
             item_name: itemName,
+            hsn_code: item.hsn_code ? String(item.hsn_code).trim() : null,
           };
 
           if (itemType === 'fabric' && isUUID(item.fabric_id)) {

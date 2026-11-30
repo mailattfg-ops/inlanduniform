@@ -2,6 +2,7 @@ const supabase = require("../config/supabase");
 const { notifyQuoteEvent } = require("../utils/notify");
 const { toSafeInt } = require("../utils/sanitize");
 const { generateNextDocumentNumber } = require("../utils/documentNumberGenerator");
+const { suggestDualSize, normalizeSize } = require("../utils/sizing");
 const crypto = require("crypto");
 const { sendMail, apiBaseUrl } = require("../utils/mailer");
 const { getOwnScope, ids: ownIds, canSeeQuote, canHqApprove } = require("../utils/ownScope");
@@ -1916,7 +1917,7 @@ exports.calculateOrgMeasurements = async (req, res) => {
     // 4. Fetch all measurements for these members
     const { data: measurements, error: measError } = await supabase
       .from("measurements")
-      .select("id, member_id, suggested_size, status, recorded_at")
+      .select("id, member_id, suggested_size, dynamic_data, status, recorded_at")
       .in("member_id", memberIds)
       .order("recorded_at", { ascending: false });
 
@@ -1963,8 +1964,17 @@ exports.calculateOrgMeasurements = async (req, res) => {
         missing_count++;
       }
 
-      // Clean suggested size to match standard tags
-      const cleanedSize = activeSize ? activeSize.trim().toUpperCase() : "";
+      // Clean and normalize suggested size to standard dual-measurement format (e.g. "38 × 28")
+      let cleanedSize = "";
+      if (activeSize) {
+        cleanedSize = normalizeSize(activeSize);
+      } else if (latest?.dynamic_data && typeof latest.dynamic_data === "object") {
+        const firstGarment = Object.keys(latest.dynamic_data)[0];
+        if (firstGarment && typeof latest.dynamic_data[firstGarment] === "object") {
+          cleanedSize = suggestDualSize(firstGarment, latest.dynamic_data[firstGarment]);
+        }
+      }
+
       if (mStatus === "Completed" && cleanedSize) {
         size_distribution[cleanedSize] =
           (size_distribution[cleanedSize] || 0) + 1;
@@ -1976,7 +1986,7 @@ exports.calculateOrgMeasurements = async (req, res) => {
         gender: m.gender,
         department_id: m.department_id,
         measurement_status: mStatus,
-        suggested_size: cleanedSize || "M", // Assume Default size M if empty/missing
+        suggested_size: cleanedSize || "38 × 28", // Default dual size for top wear
       };
     });
 
@@ -3046,21 +3056,22 @@ exports.getSharePDF = async (req, res) => {
 
         // Predefined ordering list
         const sortOrder = [
-          "Class1",
-          "Class2",
-          "Class3",
-          "Class4",
-          "Class5",
-          "Class6",
-          "Class7",
-          "Class8",
-          "Class9",
-          "Class10",
-          "Class11",
-          "Class12",
-          "C1",
-          "C2",
-          "Corporate",
+          "KG",
+          "CLASS_1", "Class1", "Class 1",
+          "CLASS_2", "Class2", "Class 2",
+          "CLASS_3", "Class3", "Class 3",
+          "CLASS_4", "Class4", "Class 4",
+          "CLASS_5", "Class5", "Class 5",
+          "CLASS_6", "Class6", "Class 6",
+          "CLASS_7", "Class7", "Class 7",
+          "CLASS_8", "Class8", "Class 8",
+          "CLASS_9", "Class9", "Class 9",
+          "CLASS_10", "Class10", "Class 10",
+          "CLASS_11", "Class11", "Class 11",
+          "CLASS_12", "Class12", "Class 12",
+          "COLLEGE_1", "C1", "College 1",
+          "COLLEGE_2", "C2", "College 2",
+          "CORPORATE", "Corporate",
         ];
 
         // Sort departments
@@ -3240,11 +3251,15 @@ exports.getSharePDF = async (req, res) => {
                 : "";
               const att2Line = att2Id ? `FAB(A) - ${att2Brand}` : "";
 
+              const selectedSize = item.size_breakdown?.selected_size || item.selected_size;
+              const sizeLine = selectedSize ? `<div class="text-gray-500 text-[10px] font-semibold mt-0.5">Size: <span class="font-bold text-gray-800">${selectedSize}</span></div>` : "";
+
               const itemDetailsHtml = `
                                 <div class="py-0.5 text-left">
                                   <div class="font-bold text-gray-500 uppercase text-[9px] tracking-wider">${deptHeader}</div>
                                   <div class="font-bold text-gray-800 text-xs">${productLine}</div>
                                   <div class="text-gray-500 text-[10px] font-semibold mt-0.5">Quantity: <span class="font-bold text-gray-800">${qty} pcs</span></div>
+                                  ${sizeLine}
                                   ${mainFabricLine ? `<div class="text-gray-400 text-[10px] font-medium">${mainFabricLine}</div>` : ""}
                                   ${att1Line ? `<div class="text-gray-400 text-[10px] font-medium">${att1Line}</div>` : ""}
                                   ${att2Line ? `<div class="text-gray-400 text-[10px] font-medium">${att2Line}</div>` : ""}
@@ -3291,10 +3306,14 @@ exports.getSharePDF = async (req, res) => {
             const price = Number(item.unit_price) || 0;
             const total = Number(item.total_price) || 0;
 
+            const selectedSize = item.size_breakdown?.selected_size || item.selected_size;
+            const sizeLine = selectedSize ? `<div class="text-gray-500 text-[10px] font-semibold mt-0.5">Size: <span class="font-bold text-gray-800">${selectedSize}</span></div>` : "";
+
             const itemDetailsHtml = `
               <div class="py-0.5 text-left">
                 <span class="font-bold text-gray-800 text-xs">${classPrefix}${pTypeName}${designNum ? ` (${designNum})` : ""}</span>
                 <div class="text-gray-500 text-[10px] font-semibold mt-0.5">Quantity: <span class="font-bold text-gray-800">${qty} pcs</span></div>
+                ${sizeLine}
                 ${fabricBrand && fabricBrand !== "Custom Fabric" ? `<div class="text-gray-400 text-[10px] font-medium">${fabricBrand}</div>` : ""}
               </div>
             `;

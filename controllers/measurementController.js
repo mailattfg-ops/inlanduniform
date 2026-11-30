@@ -1,4 +1,5 @@
 const supabase = require("../config/supabase");
+const { suggestDualSize, normalizeSize } = require("../utils/sizing");
 
 /**
  * Helper to fetch detailed staff profile (including employee ID and designation)
@@ -229,6 +230,27 @@ exports.saveMeasurement = async (req, res) => {
     // for Admin inspection and verification at /admin/approvals/measurements.
     const targetStatus = "Pending";
 
+    // Auto-compute dual-measurement suggested size if not explicitly provided
+    let resolvedSuggestedSize = suggested_size;
+    if (!resolvedSuggestedSize && dynamic_data && typeof dynamic_data === "object") {
+      const parts = [];
+      Object.keys(dynamic_data).forEach((garment) => {
+        const metrics = dynamic_data[garment];
+        if (metrics && typeof metrics === "object") {
+          const s = suggestDualSize(garment, metrics);
+          if (s && s !== "Free Size") {
+            parts.push(s);
+          }
+        }
+      });
+      if (parts.length > 0) {
+        resolvedSuggestedSize = parts[0];
+      }
+    }
+    if (resolvedSuggestedSize) {
+      resolvedSuggestedSize = normalizeSize(resolvedSuggestedSize);
+    }
+
     let data, error;
 
     const activeRecorderId = req.user?.id || recorded_by || null;
@@ -248,7 +270,7 @@ exports.saveMeasurement = async (req, res) => {
           .from("measurements")
           .update({
             dynamic_data,
-            suggested_size,
+            suggested_size: resolvedSuggestedSize,
             notes,
             status: targetStatus,
             reviewer_id: null,
@@ -271,7 +293,7 @@ exports.saveMeasurement = async (req, res) => {
             member_id,
             recorded_by: activeRecorderId,
             dynamic_data,
-            suggested_size,
+            suggested_size: resolvedSuggestedSize,
             notes,
             status: targetStatus,
             reviewer_id: null,

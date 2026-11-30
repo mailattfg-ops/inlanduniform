@@ -724,7 +724,7 @@ async function safeInsertProduct(payload) {
                     main_fabric_id, attachment_fabric1_id, attachment_fabric2_id, button_id, thread_id,
                     other_sizes, other_fits, measurement_type, class_fabric_consumption, remarks,
                     trims, attachment_fabrics, allowance,
-                    brand_name, specification, color, shade_no, size_uom
+                    brand_name, specification, color, shade_no, size_uom, hsn_code
                 } = req.body;
 
                 // Auto-derive product name for Art Numbers: Format is [Gender] [Item] [Specification] (Readymades in-house only)
@@ -845,7 +845,8 @@ async function safeInsertProduct(payload) {
                     specification: specification ? String(specification).trim() : null,
                     color: color ? String(color).trim() : null,
                     shade_no: shade_no ? String(shade_no).trim() : null,
-                    size_uom: size_uom ? String(size_uom).trim() : null
+                    size_uom: size_uom ? String(size_uom).trim() : null,
+                    hsn_code: hsn_code ? String(hsn_code).trim() : null
                 };
 
                 const { data, error } = await safeInsertProduct(insertPayload);
@@ -937,7 +938,7 @@ async function safeInsertProduct(payload) {
                     main_fabric_id, attachment_fabric1_id, attachment_fabric2_id, button_id, thread_id,
                     other_sizes, other_fits, measurement_type, class_fabric_consumption, remarks,
                     trims, attachment_fabrics, allowance,
-                    brand_name, specification, color, shade_no, size_uom
+                    brand_name, specification, color, shade_no, size_uom, hsn_code
                 } = req.body;
 
                 // Auto-derive product name for Art Numbers: Format is [Gender] [Item] [Specification] (Readymades in-house only)
@@ -1110,6 +1111,7 @@ async function safeInsertProduct(payload) {
                         color: color !== undefined ? (color ? String(color).trim() : null) : undefined,
                         shade_no: shade_no !== undefined ? (shade_no ? String(shade_no).trim() : null) : undefined,
                         size_uom: size_uom !== undefined ? (size_uom ? String(size_uom).trim() : null) : undefined,
+                        hsn_code: hsn_code !== undefined ? (hsn_code ? String(hsn_code).trim() : null) : undefined,
                         updated_at: new Date()
                     };
 
@@ -1167,6 +1169,7 @@ async function safeInsertProduct(payload) {
                     color: color !== undefined ? (color ? String(color).trim() : null) : undefined,
                     shade_no: shade_no !== undefined ? (shade_no ? String(shade_no).trim() : null) : undefined,
                     size_uom: size_uom !== undefined ? (size_uom ? String(size_uom).trim() : null) : undefined,
+                    hsn_code: hsn_code !== undefined ? (hsn_code ? String(hsn_code).trim() : null) : undefined,
                     updated_at: new Date()
                 };
 

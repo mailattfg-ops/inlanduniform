@@ -748,11 +748,12 @@ async function resolveAllFabricsForJobCard(jobCard, sizeBreakdown = null) {
     if (deptName && product.class_fabric_consumption[deptName]) {
       classConsumption = product.class_fabric_consumption[deptName];
     } else if (deptName) {
-      const cleanDept = deptName.toLowerCase().trim();
+      const cleanDept = deptName.toLowerCase().replace(/[\s_]+/g, '');
       const matchedKey = Object.keys(product.class_fabric_consumption).find(
         (k) =>
-          cleanDept.includes(k.toLowerCase().trim()) ||
-          k.toLowerCase().trim().includes(cleanDept),
+          !k.startsWith('_') &&
+          (cleanDept.includes(k.toLowerCase().replace(/[\s_]+/g, '')) ||
+           k.toLowerCase().replace(/[\s_]+/g, '').includes(cleanDept)),
       );
       if (matchedKey)
         classConsumption = product.class_fabric_consumption[matchedKey];

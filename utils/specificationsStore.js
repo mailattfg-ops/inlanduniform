@@ -7,7 +7,7 @@ const DATA_FILE = path.join(DATA_DIR, 'specifications.json');
 const INITIAL_SPECS = [
     { id: 1, item_id: 5, code: 'A', name: 'Half Sleeve', description: 'Standard half sleeve shirt', display_order: 1 },
     { id: 2, item_id: 5, code: 'B', name: 'Full Sleeve', description: 'Standard full sleeve shirt', display_order: 2 },
-    { id: 3, item_id: 5, code: 'C', name: 'Sleeveless', description: 'Sleeveless shirt', display_order: 3 },
+    { id: 3, item_id: 5, code: 'C', name: '3/4 Sleeve', description: '3/4 sleeve styling', display_order: 3 },
     { id: 4, item_id: 6, code: 'A', name: 'Half Sleeve', description: 'Cotton half sleeve', display_order: 1 },
     { id: 5, item_id: 6, code: 'B', name: 'Full Sleeve', description: 'Cotton full sleeve', display_order: 2 },
     { id: 6, item_id: 7, code: 'A', name: 'Full Length Pleated', description: 'Pleated formal trousers', display_order: 1 },

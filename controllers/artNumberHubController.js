@@ -16,6 +16,41 @@ function isMissingTableError(error) {
     );
 }
 
+function sortArtSpecs(specs) {
+    if (!Array.isArray(specs)) return [];
+    return [...specs].sort((a, b) => {
+        const oa = a?.display_order ?? 0;
+        const ob = b?.display_order ?? 0;
+        if (oa !== ob) return oa - ob;
+        const ca = String(a?.code || '');
+        const cb = String(b?.code || '');
+        if (ca !== cb) return ca.localeCompare(cb);
+        return (a?.id || 0) - (b?.id || 0);
+    });
+}
+
+function sortArtItems(items) {
+    if (!Array.isArray(items)) return [];
+    return [...items]
+        .sort((a, b) => {
+            const oa = a?.display_order !== undefined && a?.display_order !== null && a?.display_order > 0
+                ? Number(a.display_order)
+                : Number.MAX_SAFE_INTEGER;
+            const ob = b?.display_order !== undefined && b?.display_order !== null && b?.display_order > 0
+                ? Number(b.display_order)
+                : Number.MAX_SAFE_INTEGER;
+            if (oa !== ob) return oa - ob;
+            const ca = String(a?.code || '');
+            const cb = String(b?.code || '');
+            if (ca !== cb) return ca.localeCompare(cb);
+            return (a?.id || 0) - (b?.id || 0);
+        })
+        .map(d => ({
+            ...d,
+            art_item_specifications: sortArtSpecs(d.art_item_specifications)
+        }));
+}
+
 // ==========================================
 // 1. ITEMS (MASTER GARMENT ITEMS) CRUD
 // ==========================================
@@ -44,7 +79,7 @@ exports.listItems = async (req, res) => {
             throw error;
         }
 
-        // Ensure each item has art_item_specifications populated
+        // Ensure each item has art_item_specifications populated and sorted by display_order
         data = (data || []).map(d => {
             const currentSpecs = d.art_item_specifications;
             if (!currentSpecs || currentSpecs.length === 0) {
@@ -53,7 +88,7 @@ exports.listItems = async (req, res) => {
             return d;
         });
 
-        res.json(data || []);
+        res.json(sortArtItems(data));
     } catch (err) {
         console.error('[ArtNumberHub] listItems error:', err.message);
         res.status(500).json({ error: err.message });
@@ -67,13 +102,23 @@ exports.createItem = async (req, res) => {
             return res.status(400).json({ error: 'Item code and name are required' });
         }
 
+        let nextOrder = 1;
+        try {
+            const { data: existingItems } = await supabase.from('art_items').select('display_order');
+            if (Array.isArray(existingItems) && existingItems.length > 0) {
+                const maxOrder = existingItems.reduce((mx, row) => Math.max(mx, Number(row.display_order) || 0), 0);
+                nextOrder = maxOrder > 0 ? maxOrder + 1 : existingItems.length + 1;
+            }
+        } catch (_) {}
+
         const cleanCode = code.trim().toUpperCase();
         const cleanName = name.trim();
         const payload = {
             code: cleanCode,
             name: cleanName,
             description: description ? description.trim() : null,
-            product_type_id: product_type_id ? Number(product_type_id) : null
+            product_type_id: product_type_id ? Number(product_type_id) : null,
+            display_order: nextOrder
         };
 
         let { data, error } = await supabase
@@ -81,6 +126,17 @@ exports.createItem = async (req, res) => {
             .insert([payload])
             .select('*, art_item_specifications(*), product_types(id, name)')
             .single();
+
+        if (error && error.code === '42703') {
+            const { display_order, ...fallbackPayload } = payload;
+            const retryRes = await supabase
+                .from('art_items')
+                .insert([fallbackPayload])
+                .select('*, art_item_specifications(*), product_types(id, name)')
+                .single();
+            data = retryRes.data;
+            error = retryRes.error;
+        }
 
         if (error && isMissingTableError(error)) {
             // Fallback insert into art_dresses
@@ -105,6 +161,38 @@ exports.createItem = async (req, res) => {
 
         res.json({ success: true, data });
     } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+exports.reorderItems = async (req, res) => {
+    try {
+        const orderedIds = Array.isArray(req.body?.orderedIds)
+            ? req.body.orderedIds.map((id) => Number(id)).filter((id) => !isNaN(id) && id > 0)
+            : [];
+        if (orderedIds.length === 0) {
+            return res.status(400).json({ error: 'orderedIds array is required' });
+        }
+
+        const now = new Date().toISOString();
+        for (let idx = 0; idx < orderedIds.length; idx++) {
+            const { error } = await supabase
+                .from('art_items')
+                .update({ display_order: idx + 1, updated_at: now })
+                .eq('id', orderedIds[idx]);
+            if (error) {
+                if (error.code === '42703') {
+                    return res.status(400).json({
+                        error: 'display_order column is missing on art_items. Please run migration add_art_items_display_order.sql.'
+                    });
+                }
+                throw error;
+            }
+        }
+
+        res.json({ success: true });
+    } catch (err) {
+        console.error('[ArtNumberHub] reorderItems error:', err.message);
         res.status(500).json({ error: err.message });
     }
 };
@@ -725,7 +813,7 @@ exports.getMasterData = async (req, res) => {
             allSpecs = specsStore.list();
         }
 
-        itemsData = (itemsData || []).map(item => {
+        const sortedItems = sortArtItems((itemsData || []).map(item => {
             let itemSpecs = item.art_item_specifications;
             if (!itemSpecs || itemSpecs.length === 0) {
                 itemSpecs = specsStore.list(item.id);
@@ -734,12 +822,12 @@ exports.getMasterData = async (req, res) => {
                 ...item,
                 art_item_specifications: itemSpecs || []
             };
-        });
+        }));
 
         res.json({
-            items: itemsData || [],
+            items: sortedItems,
             specifications: allSpecs,
-            dresses: itemsData || [], // backward compatibility
+            dresses: sortedItems, // backward compatibility
             genders: gendersRes.data || [],
             patterns: patternsRes.data || [],
             fits: fitsRes.data || []

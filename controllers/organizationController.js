@@ -1697,7 +1697,7 @@ exports.createOrganizationJournal = async (req, res) => {
   }
 };
 
-// Organization Commercial / Job Expenses (Manual Entry)
+// Organization Commercial / Job Expenses (Manual & Final-SO Entry)
 exports.getOrganizationExpenses = async (req, res) => {
   const { id } = req.params;
   try {
@@ -1722,6 +1722,8 @@ exports.getOrganizationExpenses = async (req, res) => {
       category: row.details?.category || 'General Direct Expense',
       so_no: row.details?.so_no || '—',
       order_no: row.details?.so_no || '—',
+      order_id: row.details?.order_id || null,
+      quotation_id: row.details?.quotation_id || null,
       linked_ref: row.details?.so_no || '—',
       customer_name: row.details?.customer_name || '—',
       sales_person: row.details?.sales_person || 'Unassigned',
@@ -1729,6 +1731,8 @@ exports.getOrganizationExpenses = async (req, res) => {
       description: row.details?.description || 'Manual Expense Entry',
       amount: parseFloat(row.details?.amount || 0),
       status: row.details?.status || 'Paid',
+      auto_generated: Boolean(row.details?.auto_generated),
+      is_manual: !row.details?.auto_generated,
       created_at: row.created_at
     }));
 
@@ -1755,12 +1759,41 @@ exports.createOrganizationExpense = async (req, res) => {
   } = req.body;
 
   try {
+    const { isFinalSalesOrderStatus } = require('../utils/soExpenses');
     const parsedAmount = parseFloat(amount);
     if (isNaN(parsedAmount) || parsedAmount <= 0) {
       return res.status(400).json({ error: 'Valid expense amount is required' });
     }
     if (!description || !description.trim()) {
       return res.status(400).json({ error: 'Expense description is required' });
+    }
+
+    const trimmedSoNo = String(so_no || '').trim();
+    if (!trimmedSoNo) {
+      return res.status(400).json({ error: 'Sales Order No. is required. Expenses can only be recorded against a final Sales Order.' });
+    }
+
+    // Verify so_no matches a final Sales Order belonging to this organization (never a quotation or draft/unapproved SO)
+    const { data: orgQuotes } = await supabase
+      .from('quotations')
+      .select('id')
+      .eq('organization_id', id);
+    const quoteIds = (orgQuotes || []).map(q => q.id);
+
+    let matchedFinalOrder = null;
+    if (quoteIds.length > 0) {
+      const { data: matchingOrders } = await supabase
+        .from('orders')
+        .select('id, order_no, status, quotation_id')
+        .in('quotation_id', quoteIds)
+        .eq('order_no', trimmedSoNo);
+      matchedFinalOrder = (matchingOrders || []).find(o => isFinalSalesOrderStatus(o.status)) || null;
+    }
+
+    if (!matchedFinalOrder) {
+      return res.status(400).json({
+        error: `Expenses can only be recorded against a final approved Sales Order for this customer (invalid or non-final ref: "${trimmedSoNo}").`
+      });
     }
 
     const expVoucher = voucher_no && voucher_no.trim()
@@ -1771,13 +1804,16 @@ exports.createOrganizationExpense = async (req, res) => {
       voucher_no: expVoucher,
       date: date || new Date().toISOString(),
       category: (category && category.trim()) || 'General Direct Expense',
-      so_no: (so_no && so_no.trim()) || null,
+      so_no: matchedFinalOrder.order_no,
+      order_id: matchedFinalOrder.id,
+      quotation_id: matchedFinalOrder.quotation_id || null,
       customer_name: (customer_name && customer_name.trim()) || null,
       sales_person: (sales_person && sales_person.trim()) || null,
       payment_mode: payment_mode || 'Bank Transfer',
       description: description.trim(),
       amount: parsedAmount,
-      status: status || 'Paid'
+      status: status || 'Paid',
+      auto_generated: false
     };
 
     const { data, error } = await supabase
@@ -1804,6 +1840,10 @@ exports.createOrganizationExpense = async (req, res) => {
         id: `EXP-MAN-${data.id}`,
         db_id: data.id,
         ...details,
+        order_no: details.so_no,
+        linked_ref: details.so_no,
+        expense_ref: details.voucher_no,
+        is_manual: true,
         created_at: data.created_at
       }
     });

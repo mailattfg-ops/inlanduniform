@@ -4598,7 +4598,7 @@ exports.corporateApproveSo = async (req, res) => {
 
     const { data: quotation, error: fetchErr } = await supabase
       .from('quotations')
-      .select('id, quotation_no, status, metrics_summary, organization_id, branch_id, lead_id')
+      .select('id, quotation_no, title, status, final_quote_value, metrics_summary, organization_id, branch_id, lead_id, created_at')
       .eq('id', id)
       .single();
 
@@ -4643,16 +4643,18 @@ exports.corporateApproveSo = async (req, res) => {
       return res.status(500).json({ error: 'Failed to record Corporate approval on quotation' });
     }
 
-    // Ensure order exists in orders table with status 'Corporate Accepted'
+    // Ensure order exists in orders table with status 'Corporate Accepted', and record SO expenses
     try {
+      const { recordFinalSalesOrderExpenses } = require('../utils/soExpenses');
       const { data: existingOrder } = await supabase
         .from('orders')
-        .select('id')
+        .select('id, order_no, branch_id, quotation_id, created_at')
         .eq('quotation_id', quotation.id)
         .maybeSingle();
 
+      let finalOrder = null;
       if (existingOrder) {
-        await supabase
+        const { data: updOrd } = await supabase
           .from('orders')
           .update({
             status: 'Corporate Accepted',
@@ -4662,7 +4664,10 @@ exports.corporateApproveSo = async (req, res) => {
             corporate_action_reason: approval_notes || null,
             updated_at: now
           })
-          .eq('id', existingOrder.id);
+          .eq('id', existingOrder.id)
+          .select()
+          .single();
+        finalOrder = updOrd || { ...existingOrder, status: 'Corporate Accepted' };
       } else {
         const branch_id = quotation.branch_id || req.user?.branchId || 1;
         const order_no = await generateNextDocumentNumber(supabase, {
@@ -4673,7 +4678,7 @@ exports.corporateApproveSo = async (req, res) => {
           date: new Date()
         });
 
-        await supabase
+        const { data: insOrd } = await supabase
           .from('orders')
           .insert([{
             quotation_id: quotation.id,
@@ -4688,7 +4693,19 @@ exports.corporateApproveSo = async (req, res) => {
             order_notes: approval_notes || '',
             created_at: now,
             updated_at: now
-          }]);
+          }])
+          .select()
+          .single();
+        finalOrder = insOrd;
+      }
+
+      if (finalOrder) {
+        await recordFinalSalesOrderExpenses({
+          supabase,
+          order: finalOrder,
+          quotation,
+          performedBy: req.user?.id || null
+        });
       }
     } catch (orderErr) {
       console.warn('[corporateApproveSo] Warning creating order record:', orderErr.message);

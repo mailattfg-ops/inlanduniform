@@ -2,6 +2,7 @@ const supabase = require('../config/supabase');
 const { notifyOrderEvent } = require('../utils/notify');
 const { getOwnScope, ids: ownIds, canHqApprove } = require('../utils/ownScope');
 const { generateNextDocumentNumber } = require('../utils/documentNumberGenerator');
+const { isFinalSalesOrderStatus, recordFinalSalesOrderExpenses } = require('../utils/soExpenses');
 const { toSafeInt } = require('../utils/sanitize');
 
 // Helper to check if user is admin
@@ -363,14 +364,19 @@ exports.createOrder = async (req, res) => {
 
         if (orderError) throw orderError;
 
-        // If order was created directly in a confirmed/accepted state, allocate stock
-        if (['Placed', 'Corporate Accepted'].includes(initialStatus)) {
+        // If order was created directly in a confirmed/accepted state, allocate stock and record SO expenses
+        if (isFinalSalesOrderStatus(initialStatus)) {
             try {
                 const inventoryService = require('../services/inventoryService');
                 await inventoryService.allocateStockForOrder(newOrder.id);
             } catch (stockErr) {
                 console.error('[InventoryHook] Stock allocation failed:', stockErr.message);
             }
+            await recordFinalSalesOrderExpenses({
+                supabase,
+                order: newOrder,
+                performedBy: req.user?.id || null
+            });
         }
 
         // Log action in record_activity_logs
@@ -719,6 +725,13 @@ exports.corporateAction = async (req, res) => {
 
                 // Confirm stock reservation for the accepted order
                 await inventoryService.allocateStockForOrder(id);
+
+                // Record allocated expenses strictly against this final Sales Order
+                await recordFinalSalesOrderExpenses({
+                    supabase,
+                    order: updatedOrder || { ...order, status: 'Corporate Accepted' },
+                    performedBy: req.user?.id || null
+                });
             } else if (action === 'Reject') {
                 // If previously allocated, release reservations
                 await inventoryService.releaseStockForOrder(id);
@@ -813,6 +826,15 @@ exports.updateOrderStatus = async (req, res) => {
             .single();
 
         if (updateError) throw updateError;
+
+        // If the order transitioned into a final Sales Order status, record its expenses idempotently
+        if (isFinalSalesOrderStatus(status)) {
+            await recordFinalSalesOrderExpenses({
+                supabase,
+                order: updatedOrder,
+                performedBy: req.user?.id || null
+            });
+        }
 
         // Fulfill or release stock based on status transitions
         try {

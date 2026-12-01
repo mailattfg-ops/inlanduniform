@@ -6,6 +6,7 @@ const { authMiddleware, checkPermission } = require('../middleware/authMiddlewar
 // --- ITEMS (MASTER GARMENT ITEMS) ---
 router.get('/items', controller.listItems);
 router.post('/items', authMiddleware, checkPermission(['manage_products']), controller.createItem);
+router.put('/items/reorder', authMiddleware, checkPermission(['manage_products']), controller.reorderItems);
 router.put('/items/:id', authMiddleware, checkPermission(['manage_products']), controller.updateItem);
 router.delete('/items/:id', authMiddleware, checkPermission(['manage_products']), controller.deleteItem);
 

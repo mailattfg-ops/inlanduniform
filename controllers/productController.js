@@ -88,7 +88,12 @@ async function findOrCreateProductDesignNumber(code) {
 
 async function registerArtNumberInHub(art_number, base_size, fit, allowance) {
     if (!art_number) return;
-    if (art_number.startsWith('ACC-') || art_number.startsWith('TRIM-') || art_number.startsWith('FAB-')) return;
+    if (
+        art_number.startsWith('ACC-') ||
+        art_number.startsWith('TRIM-') ||
+        art_number.startsWith('FAB-') ||
+        /^[A-Z]{2,}-\d+$/i.test(art_number.trim())
+    ) return;
     try {
         const parts = art_number.split('-');
         let rawItemCode = null;

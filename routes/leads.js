@@ -20,6 +20,7 @@ router.post('/:id/assign-staff', leadController.assignStaff);
 router.post('/:id/revert-stage', leadController.revertStage);
 router.post('/:id/activity', leadController.logActivity);
 router.get('/:id/activities', leadController.getActivities);
+router.delete('/:id/activities/:activityId', leadController.deleteActivity);
 router.get('/:id/stage-history', leadController.getStageHistory);
 
 // Conversion & Legacy Endpoints

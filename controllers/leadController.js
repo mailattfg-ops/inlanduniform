@@ -121,6 +121,44 @@ async function generateNextCustomerCodeLocal() {
     }
 }
 
+const PLACEHOLDER_STAFF_NAMES = new Set([
+    'sales representative', 'commercial team', 'finance staff', 'staff member', 'operations team',
+    'branch user', 'marketing staff', 'corporate approver', 'production lead', 'branch manager', 'staff', 'user'
+]);
+
+function capitalizeFirstChar(str) {
+    if (!str || typeof str !== 'string') return '';
+    return str.replace(/^(\s*)([a-z])/, (_, ws, ch) => ws + ch.toUpperCase());
+}
+
+function isManualActivityLog(act) {
+    if (!act) return false;
+    if (act.metadata?.is_custom_log === true || act.is_custom_log === true) return true;
+    const actType = String(act.activity_type || '').trim().toLowerCase();
+    return actType === 'manual note' || actType === 'manual_note' || actType === 'custom_log' || actType === 'custom note';
+}
+
+function isSameLogAuthor(act, reqUser) {
+    if (!act || !reqUser) return false;
+    const metaUserId = act.metadata?.performed_by_user_id || act.author?.user_id || act.performed_by_user_id;
+    if (metaUserId && reqUser.id) {
+        return String(metaUserId) === String(reqUser.id);
+    }
+    if (act.performed_by && reqUser.employeeRecordId) {
+        return Number(act.performed_by) === Number(reqUser.employeeRecordId);
+    }
+    const actEmpId = String(act.performed_by_emp_id || act.author?.employee_id || '').trim();
+    if (actEmpId && actEmpId.toUpperCase() !== 'STAFF' && reqUser.employeeId) {
+        return actEmpId.toLowerCase() === String(reqUser.employeeId).trim().toLowerCase();
+    }
+    const actName = String(act.performed_by_name || act.author?.name || '').trim().toLowerCase();
+    const userName = String(reqUser.fullName || reqUser.full_name || reqUser.name || reqUser.username || '').trim().toLowerCase();
+    if (actName && userName && !PLACEHOLDER_STAFF_NAMES.has(actName)) {
+        return actName === userName;
+    }
+    return false;
+}
+
 // Derive authenticated staff member strictly from session (never client payload)
 async function resolveStaffIdentity(req) {
     const userId = req.user?.id;
@@ -139,6 +177,7 @@ async function resolveStaffIdentity(req) {
         const { data: employee } = await query.maybeSingle();
         if (employee) {
             return {
+                user_id: userId ? String(userId) : null,
                 id: employee.id,
                 employee_id: employee.employee_id,
                 full_name: employee.full_name,
@@ -153,6 +192,7 @@ async function resolveStaffIdentity(req) {
     }
 
     return {
+        user_id: userId ? String(userId) : null,
         id: null,
         employee_id: req.user?.employeeId || 'STAFF',
         full_name: req.user?.fullName || req.user?.username || 'Staff Member',
@@ -270,6 +310,7 @@ async function recordLeadActivity(leadId, {
     const timeStr = now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
 
     const safeStaff = staff || {
+        user_id: null,
         id: null,
         employee_id: 'STAFF',
         full_name: 'Staff Member',
@@ -278,9 +319,15 @@ async function recordLeadActivity(leadId, {
         branch_name: null
     };
 
+    const remarkEntryId = `act_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const isCustomLog = Boolean(metadata?.is_custom_log || String(finalActivityType).trim().toLowerCase() === 'manual note');
+
     const finalMetadata = {
         ...(metadata || {}),
-        branch_name: safeStaff.branch_name || safeStaff.branch || (metadata && metadata.branch_name) || null
+        branch_name: safeStaff.branch_name || safeStaff.branch || (metadata && metadata.branch_name) || null,
+        performed_by_user_id: safeStaff.user_id || (metadata && metadata.performed_by_user_id) || null,
+        is_custom_log: isCustomLog,
+        remark_entry_id: remarkEntryId
     };
 
     // 1. Relational Table Insertion
@@ -326,9 +373,10 @@ async function recordLeadActivity(leadId, {
 
     // 2. Remarks JSONB Synchronization (Guarantees backward compatibility)
     const newEntry = {
-        id: `act_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        id: remarkEntryId,
         stage,
         activity_type: finalActivityType,
+        is_custom_log: isCustomLog,
         date: dateStr,
         time: timeStr,
         text: finalNotes,
@@ -338,6 +386,7 @@ async function recordLeadActivity(leadId, {
         response_type: finalResponseType,
         outcome: outcome || finalResponseType,
         author: {
+            user_id: safeStaff.user_id || null,
             name: safeStaff.full_name,
             employee_id: safeStaff.employee_id,
             designation: safeStaff.designation,
@@ -1476,10 +1525,17 @@ module.exports = {
             response_type,
             responseType,
             outcome,
+            is_custom_log,
             metadata
         } = req.body;
 
-        const logNotes = (text || remarks || notes || remark || '').toString().trim();
+        const isCustomNote = Boolean(
+            is_custom_log ||
+            metadata?.is_custom_log ||
+            String(activity_type || activityType || '').trim().toLowerCase() === 'manual note'
+        );
+        const rawNotes = (text || remarks || notes || remark || '').toString().trim();
+        const logNotes = isCustomNote ? capitalizeFirstChar(rawNotes) : rawNotes;
 
         if (!logNotes) {
             return res.status(400).json({ error: 'Log notes/remarks are required' });
@@ -1519,81 +1575,82 @@ module.exports = {
             let transitionReason = '';
             let orgResult = null;
 
-            // --- STAGE-SPECIFIC PROGRESSION RULES ---
-
-            // A. FEEDS STAGE
-            if (targetStage === STAGES.FEEDS || targetStage === 'Contacted Leads' || targetStage === 'Open Feeds') {
-                if (normResponse === 'positive') {
-                    nextIsCold = false; // clears cold flags
-                    // Returning customer (already has branch from organization): directly goes to New Leads
-                    if (lead.is_returning_customer || lead.branch_id || lead.origin === 'BRANCH') {
-                        nextStatus = STAGES.NEW_LEADS;
-                        transitionReason = lead.is_returning_customer
-                            ? 'Positive response: Returning customer converted -> New Leads (pending sales person assignment)'
-                            : 'Positive field feed response (Branch-created) -> New Leads';
+            // --- STAGE-SPECIFIC PROGRESSION RULES (skipped for manual/custom note logs) ---
+            if (!isCustomNote) {
+                // A. FEEDS STAGE
+                if (targetStage === STAGES.FEEDS || targetStage === 'Contacted Leads' || targetStage === 'Open Feeds') {
+                    if (normResponse === 'positive') {
+                        nextIsCold = false; // clears cold flags
+                        // Returning customer (already has branch from organization): directly goes to New Leads
+                        if (lead.is_returning_customer || lead.branch_id || lead.origin === 'BRANCH') {
+                            nextStatus = STAGES.NEW_LEADS;
+                            transitionReason = lead.is_returning_customer
+                                ? 'Positive response: Returning customer converted -> New Leads (pending sales person assignment)'
+                                : 'Positive field feed response (Branch-created) -> New Leads';
+                        } else {
+                            nextStatus = STAGES.OPEN_LEADS;
+                            transitionReason = 'Positive field feed response (HQ-created) -> Open Leads';
+                        }
+                    } else if (normResponse === 'negative' || normResponse === 'not_interested' || normResponse === 'rejected') {
+                        nextStatus = 'Contacted Leads';
+                        nextIsCold = true; // Cold Feed badge near sector
+                        transitionReason = 'Negative field feed response (Prospect declined / Cold Feed)';
                     } else {
-                        nextStatus = STAGES.OPEN_LEADS;
-                        transitionReason = 'Positive field feed response (HQ-created) -> Open Leads';
+                        nextStatus = 'Contacted Leads';
+                        nextIsCold = false;
+                        transitionReason = 'Feed follow-up response recorded -> Contacted Leads (Hold / Pending)';
                     }
-                } else if (normResponse === 'negative' || normResponse === 'not_interested' || normResponse === 'rejected') {
-                    nextStatus = 'Contacted Leads';
-                    nextIsCold = true; // Cold Feed badge near sector
-                    transitionReason = 'Negative field feed response (Prospect declined / Cold Feed)';
-                } else {
-                    nextStatus = 'Contacted Leads';
-                    nextIsCold = false;
-                    transitionReason = 'Feed follow-up response recorded -> Contacted Leads (Hold / Pending)';
                 }
-            }
 
-            // B. FOLLOW-UPS STAGE
-            else if (targetStage === STAGES.FOLLOW_UPS) {
-                if (normResponse === 'positive') {
-                    nextStatus = STAGES.MEETINGS;
-                    nextIsCold = false;
-                    transitionReason = 'Positive follow-up response -> Advancing to Meetings';
-                } else if (normResponse === 'negative' || normResponse === 'cold_lead' || normResponse === 'rejected') {
+                // B. FOLLOW-UPS STAGE
+                else if (targetStage === STAGES.FOLLOW_UPS) {
+                    if (normResponse === 'positive') {
+                        nextStatus = STAGES.MEETINGS;
+                        nextIsCold = false;
+                        transitionReason = 'Positive follow-up response -> Advancing to Meetings';
+                    } else if (normResponse === 'negative' || normResponse === 'cold_lead' || normResponse === 'rejected') {
+                        nextStatus = STAGES.FOLLOW_UPS;
+                        nextIsCold = true; // Cold Lead in Follow-ups
+                        transitionReason = 'Negative follow-up response (Prospect declined / Cold Lead)';
+                    } else {
+                        // Hold: keeps any existing cold tag
+                        nextStatus = STAGES.FOLLOW_UPS;
+                        nextIsCold = lead.is_cold || false;
+                        transitionReason = 'Follow-up on hold/pending (remains in Follow-ups)';
+                    }
+                }
+
+                // C. MEETINGS STAGE (Creates Customer in organizations)
+                else if (targetStage === STAGES.MEETINGS) {
+                    const isApproved = ['positive', 'approved', 'hot', 'hot_lead', 'hot lead'].includes(normResponse) ||
+                                       ['positive', 'approved', 'hot', 'hot_lead', 'hot lead'].includes(String(outcome || '').toLowerCase());
+
+                    try {
+                        orgResult = await ensureOrganizationForLead(lead, req, { createPortalCredentials: isApproved });
+                    } catch (orgErr) {
+                        console.warn('[logActivity] ensureOrganizationForLead warning:', orgErr.message);
+                    }
+
+                    if (isApproved) {
+                        nextStatus = STAGES.HOT_LEADS;
+                        nextIsCold = false;
+                        transitionReason = 'Meeting outcome approved -> Hot Lead';
+                    } else {
+                        // Rejected: Route back to Follow-ups queue with is_cold = true
+                        nextStatus = STAGES.FOLLOW_UPS;
+                        nextIsCold = true;
+                        transitionReason = 'Meeting rejected -> Lead marked Cold Lead and returned to Follow-ups queue';
+
+                        // Audit transition to Follow-ups (Cold Lead tag)
+                        await recordStageTransition(id, STAGES.FOLLOW_UPS, 'Meeting rejected by prospect (Marked Cold Lead under Follow-ups)', staff);
+                    }
+                }
+
+                // D. SALES LEADS -> Outbound contact initiated
+                else if (targetStage === STAGES.SALES_LEADS && normResponse !== 'hold') {
                     nextStatus = STAGES.FOLLOW_UPS;
-                    nextIsCold = true; // Cold Lead in Follow-ups
-                    transitionReason = 'Negative follow-up response (Prospect declined / Cold Lead)';
-                } else {
-                    // Hold: keeps any existing cold tag
-                    nextStatus = STAGES.FOLLOW_UPS;
-                    nextIsCold = lead.is_cold || false;
-                    transitionReason = 'Follow-up on hold/pending (remains in Follow-ups)';
+                    transitionReason = 'Outreach initiated -> Moved to Follow-ups';
                 }
-            }
-
-            // C. MEETINGS STAGE (Creates Customer in organizations)
-            else if (targetStage === STAGES.MEETINGS) {
-                const isApproved = ['positive', 'approved', 'hot', 'hot_lead', 'hot lead'].includes(normResponse) ||
-                                   ['positive', 'approved', 'hot', 'hot_lead', 'hot lead'].includes(String(outcome || '').toLowerCase());
-
-                try {
-                    orgResult = await ensureOrganizationForLead(lead, req, { createPortalCredentials: isApproved });
-                } catch (orgErr) {
-                    console.warn('[logActivity] ensureOrganizationForLead warning:', orgErr.message);
-                }
-
-                if (isApproved) {
-                    nextStatus = STAGES.HOT_LEADS;
-                    nextIsCold = false;
-                    transitionReason = 'Meeting outcome approved -> Hot Lead';
-                } else {
-                    // Rejected: Route back to Follow-ups queue with is_cold = true
-                    nextStatus = STAGES.FOLLOW_UPS;
-                    nextIsCold = true;
-                    transitionReason = 'Meeting rejected -> Lead marked Cold Lead and returned to Follow-ups queue';
-
-                    // Audit transition to Follow-ups (Cold Lead tag)
-                    await recordStageTransition(id, STAGES.FOLLOW_UPS, 'Meeting rejected by prospect (Marked Cold Lead under Follow-ups)', staff);
-                }
-            }
-
-            // D. SALES LEADS -> Outbound contact initiated
-            else if (targetStage === STAGES.SALES_LEADS && normResponse !== 'hold') {
-                nextStatus = STAGES.FOLLOW_UPS;
-                transitionReason = 'Outreach initiated -> Moved to Follow-ups';
             }
 
             // Record relational activity and sync remarks
@@ -1605,7 +1662,7 @@ module.exports = {
                 responseType: normResponse,
                 response_type: normResponse,
                 outcome: outcome || normResponse,
-                metadata: metadata || {},
+                metadata: { ...(metadata || {}), is_custom_log: isCustomNote },
                 staff,
                 currentRemarks: lead.remarks
             });
@@ -1708,34 +1765,54 @@ module.exports = {
                 }
             }
 
-            const { data, error } = await query.order('created_at', { ascending: false });
+            const [{ data, error }, { data: latestActRow }] = await Promise.all([
+                query.order('created_at', { ascending: false }).order('id', { ascending: false }),
+                supabase
+                    .from('lead_activities')
+                    .select('id, created_at')
+                    .eq('lead_id', id)
+                    .order('created_at', { ascending: false })
+                    .order('id', { ascending: false })
+                    .limit(1)
+                    .maybeSingle()
+            ]);
 
             // If relational table query succeeds, return rows formatted
             if (!error && data && data.length > 0) {
-                const formatted = data.map(act => ({
-                    id: act.id,
-                    lead_id: act.lead_id,
-                    stage: act.stage,
-                    activity_type: act.activity_type,
-                    response_type: act.response_type,
-                    response: act.response_type,
-                    outcome: act.outcome || act.response_type,
-                    remarks: act.notes,
-                    notes: act.notes,
-                    text: act.notes,
-                    staff_name: act.performed_by_name || 'Staff Member',
-                    staff_employee_id: act.performed_by_emp_id || 'STAFF',
-                    staff_designation: act.performed_by_designation || 'Staff',
-                    staff_department: act.performed_by_dept || 'Operations',
-                    staff_branch: act.metadata?.branch_name || act.metadata?.branch || null,
-                    created_at: act.created_at
-                }));
+                const formatted = data.map(act => {
+                    const isLastLog = Boolean(latestActRow && String(act.id) === String(latestActRow.id));
+                    const isManual = isManualActivityLog(act);
+                    const isOwner = isSameLogAuthor(act, req.user);
+                    return {
+                        id: act.id,
+                        lead_id: act.lead_id,
+                        stage: act.stage,
+                        activity_type: act.activity_type,
+                        is_custom_log: isManual,
+                        is_last_log: isLastLog,
+                        can_delete: Boolean(isLastLog && isManual && isOwner),
+                        response_type: act.response_type,
+                        response: act.response_type,
+                        outcome: act.outcome || act.response_type,
+                        remarks: act.notes,
+                        notes: act.notes,
+                        text: act.notes,
+                        staff_name: act.performed_by_name || 'Staff Member',
+                        staff_employee_id: act.performed_by_emp_id || 'STAFF',
+                        staff_designation: act.performed_by_designation || 'Staff',
+                        staff_department: act.performed_by_dept || 'Operations',
+                        staff_branch: act.metadata?.branch_name || act.metadata?.branch || null,
+                        created_at: act.created_at
+                    };
+                });
                 return res.json({ success: true, activities: formatted });
             }
 
-            // Fallback: parse remarks JSONB from lead
+            // Fallback: parse remarks JSONB from lead (only if no rows in lead_activities exist for this lead)
             const { data: lead } = await supabase.from('leads').select('remarks').eq('id', id).maybeSingle();
-            let remarks = Array.isArray(lead?.remarks) ? lead.remarks : [];
+            const allRemarks = Array.isArray(lead?.remarks) ? lead.remarks : [];
+            const globalLatestRemark = !latestActRow && allRemarks.length > 0 ? allRemarks[allRemarks.length - 1] : null;
+            let remarks = [...allRemarks];
 
             if (stage && stage !== 'ALL') {
                 if (stage === 'Follow-ups' || stage === 'Cold Leads') {
@@ -1760,28 +1837,155 @@ module.exports = {
                 }
             }
 
-            const formatted = remarks.map((r, i) => ({
-                id: r.id || i,
-                lead_id: id,
-                stage: r.stage || (stage && stage !== 'ALL' ? stage : 'Follow-ups'),
-                activity_type: r.activity_type || r.response_type || 'Note',
-                response_type: r.response_type || r.response || r.outcome,
-                response: r.response || r.response_type || r.outcome,
-                outcome: r.outcome || r.response_type,
-                remarks: r.text || r.remarks || r.notes || '',
-                notes: r.text || r.remarks || r.notes || '',
-                text: r.text || r.remarks || r.notes || '',
-                staff_name: r.author?.name || 'Staff Member',
-                staff_employee_id: r.author?.employee_id || 'STAFF',
-                staff_designation: r.author?.designation || 'Staff',
-                staff_department: r.author?.department || 'Operations',
-                staff_branch: r.author?.branch || r.author?.branch_name || r.metadata?.branch_name || null,
-                created_at: r.date ? `${r.date} ${r.time || ''}` : new Date().toISOString()
-            })).reverse();
+            const formatted = remarks.map((r, i) => {
+                const isLastLog = Boolean(
+                    globalLatestRemark &&
+                    (r === globalLatestRemark || (r.id && globalLatestRemark.id && String(r.id) === String(globalLatestRemark.id)))
+                );
+                const isManual = isManualActivityLog(r);
+                const isOwner = isSameLogAuthor(r, req.user);
+                return {
+                    id: r.id || i,
+                    lead_id: id,
+                    stage: r.stage || (stage && stage !== 'ALL' ? stage : 'Follow-ups'),
+                    activity_type: r.activity_type || r.response_type || 'Note',
+                    is_custom_log: isManual,
+                    is_last_log: isLastLog,
+                    can_delete: Boolean(isLastLog && isManual && isOwner),
+                    response_type: r.response_type || r.response || r.outcome,
+                    response: r.response || r.response_type || r.outcome,
+                    outcome: r.outcome || r.response_type,
+                    remarks: r.text || r.remarks || r.notes || '',
+                    notes: r.text || r.remarks || r.notes || '',
+                    text: r.text || r.remarks || r.notes || '',
+                    staff_name: r.author?.name || 'Staff Member',
+                    staff_employee_id: r.author?.employee_id || 'STAFF',
+                    staff_designation: r.author?.designation || 'Staff',
+                    staff_department: r.author?.department || 'Operations',
+                    staff_branch: r.author?.branch || r.author?.branch_name || r.metadata?.branch_name || null,
+                    created_at: r.date ? `${r.date} ${r.time || ''}` : new Date().toISOString()
+                };
+            }).reverse();
 
             res.json({ success: true, activities: formatted });
         } catch (err) {
             console.error('[leadController.getActivities] Error:', err);
+            res.status(500).json({ error: err.message });
+        }
+    },
+
+    // 10b. Delete Last Manually Entered Activity Log (Strict: Last log + Manual log + Same Author only)
+    deleteActivity: async (req, res) => {
+        const { id, activityId } = req.params;
+        try {
+            if (await getOwnScope(req)) {
+                const { data: leadRow } = await supabase.from('leads').select('id, assigned_staff_id').eq('id', id).maybeSingle();
+                if (leadRow && !(await canSeeLead(req, leadRow))) {
+                    return res.status(403).json({ error: 'Access Denied: this lead is not assigned to you' });
+                }
+            }
+
+            const { data: lead, error: leadErr } = await supabase
+                .from('leads')
+                .select('id, remarks')
+                .eq('id', id)
+                .maybeSingle();
+
+            if (leadErr) throw leadErr;
+            if (!lead) return res.status(404).json({ error: 'Lead not found' });
+
+            // Check relational lead_activities table for the true global latest log on this lead
+            const { data: latestActRow, error: latestErr } = await supabase
+                .from('lead_activities')
+                .select('*')
+                .eq('lead_id', id)
+                .order('created_at', { ascending: false })
+                .order('id', { ascending: false })
+                .limit(1)
+                .maybeSingle();
+
+            if (latestErr) throw latestErr;
+
+            if (latestActRow) {
+                if (String(latestActRow.id) !== String(activityId)) {
+                    return res.status(400).json({ error: 'Only the last entered log can be deleted.' });
+                }
+                if (!isManualActivityLog(latestActRow)) {
+                    return res.status(403).json({ error: 'Only manually entered logs can be deleted.' });
+                }
+                if (!isSameLogAuthor(latestActRow, req.user)) {
+                    return res.status(403).json({ error: 'Only the person who entered this log can delete it.' });
+                }
+
+                const { error: delErr } = await supabase
+                    .from('lead_activities')
+                    .delete()
+                    .eq('id', latestActRow.id)
+                    .eq('lead_id', id);
+
+                if (delErr) throw delErr;
+
+                // Synchronize remarks JSONB on leads
+                const currentRemarks = Array.isArray(lead.remarks) ? [...lead.remarks] : [];
+                if (currentRemarks.length > 0) {
+                    const targetRemarkId = latestActRow.metadata?.remark_entry_id;
+                    let removeIdx = -1;
+                    if (targetRemarkId) {
+                        removeIdx = currentRemarks.findIndex(r => String(r.id) === String(targetRemarkId));
+                    }
+                    if (removeIdx === -1) {
+                        for (let i = currentRemarks.length - 1; i >= 0; i--) {
+                            const r = currentRemarks[i];
+                            const rNotes = String(r.text || r.remarks || r.notes || '').trim();
+                            if (rNotes === String(latestActRow.notes || '').trim() && (!r.stage || r.stage === latestActRow.stage)) {
+                                removeIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (removeIdx !== -1) {
+                        currentRemarks.splice(removeIdx, 1);
+                        await supabase
+                            .from('leads')
+                            .update({ remarks: currentRemarks, updated_at: new Date() })
+                            .eq('id', id);
+                    }
+                }
+
+                return res.json({ success: true, message: 'Manual log entry deleted' });
+            }
+
+            // Fallback: legacy leads where logs exist only in leads.remarks JSONB
+            const remarks = Array.isArray(lead.remarks) ? [...lead.remarks] : [];
+            if (remarks.length === 0) {
+                return res.status(404).json({ error: 'Log entry not found' });
+            }
+
+            const lastIdx = remarks.length - 1;
+            const lastRemark = remarks[lastIdx];
+            const lastRemarkId = String(lastRemark.id ?? lastIdx);
+
+            if (lastRemarkId !== String(activityId)) {
+                return res.status(400).json({ error: 'Only the last entered log can be deleted.' });
+            }
+            if (!isManualActivityLog(lastRemark)) {
+                return res.status(403).json({ error: 'Only manually entered logs can be deleted.' });
+            }
+            if (!isSameLogAuthor(lastRemark, req.user)) {
+                return res.status(403).json({ error: 'Only the person who entered this log can delete it.' });
+            }
+
+            remarks.pop();
+            const { error: updErr } = await supabase
+                .from('leads')
+                .update({ remarks, updated_at: new Date() })
+                .eq('id', id);
+
+            if (updErr) throw updErr;
+
+            return res.json({ success: true, message: 'Manual log entry deleted' });
+        } catch (err) {
+            console.error('[leadController.deleteActivity] Error:', err);
             res.status(500).json({ error: err.message });
         }
     },

@@ -1,4 +1,5 @@
 const supabase = require("../config/supabase");
+const { columnsExcept, omitKeys, isColumnError } = require("../utils/columnsExcept");
 const { generateNextDocumentNumber } = require("../utils/documentNumberGenerator");
 
 const createInventoryHandler = (tableName) => {
@@ -98,12 +99,14 @@ async function generateNextFabricCodeLocal() {
 exports.fabrics = {
   list: async (req, res) => {
     try {
-      const { data, error } = await supabase
-        .from("fabrics")
-        .select("*")
-        .order("code", { ascending: true });
-      if (error) throw error;
-      res.json(data);
+      // ?lite=1 leaves out the embedded pictures, for pages that only need fabric details
+      const lite = req.query.lite === "1" || req.query.lite === "true";
+      const EXCLUDE = lite ? ["image", "images"] : [];
+      const run = (cols) => supabase.from("fabrics").select(cols).order("code", { ascending: true });
+      let r = await run(lite ? columnsExcept("fabrics", EXCLUDE) : "*");
+      if (r.error && lite && isColumnError(r.error)) r = await run("*");
+      if (r.error) throw r.error;
+      res.json(lite ? omitKeys(r.data, EXCLUDE) : r.data);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -1000,18 +1003,21 @@ exports.trims = {
   list: async (req, res) => {
     try {
       const { category_id } = req.query;
-      let query = supabase
-        .from("trims")
-        .select(
-          "*, category:trim_categories(id, name, code_prefix, default_uom)",
-        )
-        .order("code", { ascending: true });
+      // ?lite=1 leaves out the embedded pictures, for pages that only need trim details
+      const lite = req.query.lite === "1" || req.query.lite === "true";
+      const EXCLUDE = lite ? ["images"] : [];
+      const run = (cols) => {
+        let query = supabase
+          .from("trims")
+          .select(`${cols}, category:trim_categories(id, name, code_prefix, default_uom)`)
+          .order("code", { ascending: true });
+        if (category_id) query = query.eq("category_id", category_id);
+        return query;
+      };
 
-      if (category_id) {
-        query = query.eq("category_id", category_id);
-      }
-
-      const { data, error } = await query;
+      let { data, error } = await run(lite ? columnsExcept("trims", EXCLUDE) : "*");
+      if (error && lite && isColumnError(error)) ({ data, error } = await run("*"));
+      if (!error && lite) data = omitKeys(data, EXCLUDE);
       if (error) {
         console.error('❌ [DATABASE ERROR] Table "trims" query failed:');
         console.error('  Code:', error.code, '| Message:', error.message);

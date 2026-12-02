@@ -1,4 +1,5 @@
 const supabase = require('../config/supabase');
+const { columnsExcept, omitKeys, isColumnError } = require('../utils/columnsExcept');
 
 const parseMaterialsMetadata = (rawText) => {
     if (!rawText) return { main_fabric_id: null, attachment_fabric1_id: null, attachment_fabric2_id: null, main_fabric_meters: null, description: null, cleanMaterials: '' };
@@ -401,13 +402,21 @@ function parseProductMetadata(p) {
 
 exports.listProducts = async (req, res) => {
     try {
-        const { data: products, error: prodError } = await supabase
+        // ?lite=1 leaves out the pictures (the images column and any pictures saved
+        // inside remarks), for pages that only need product details. The remarks
+        // text stays, because brand/colour are parsed from it below.
+        const lite = req.query.lite === '1' || req.query.lite === 'true';
+        const run = (cols) => supabase
             .from('products')
-            .select(`
-                *,
-                product_types(id, name)
-            `)
+            .select(`${cols}, product_types(id, name)`)
             .order('created_at', { ascending: false });
+        let { data: products, error: prodError } = await run(lite ? columnsExcept('products', ['images']) : '*');
+        if (prodError && lite && isColumnError(prodError)) ({ data: products, error: prodError } = await run('*'));
+        if (!prodError && lite) {
+            products = omitKeys(products, ['images']).map((p) => (Array.isArray(p.remarks)
+                ? { ...p, remarks: p.remarks.map((r) => (r && typeof r === 'object' ? { ...r, images: undefined } : r)) }
+                : p));
+        }
 
         if (prodError) {
             console.error('❌ [DATABASE ERROR] Table "products" query failed:');

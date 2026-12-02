@@ -1,4 +1,5 @@
 const supabase = require("../config/supabase");
+const { columnsExcept, omitKeys, isColumnError } = require("../utils/columnsExcept");
 const { notifyQuoteEvent } = require("../utils/notify");
 const { toSafeInt } = require("../utils/sanitize");
 const { generateNextDocumentNumber } = require("../utils/documentNumberGenerator");
@@ -801,44 +802,44 @@ exports.listQuotations = async (req, res) => {
       return res.json([]);
     }
 
-    let query = supabase
-      .from("quotations")
-      .select(
-        "*, organizations(*, relationship_manager:employees!organizations_relationship_manager_id_fkey(id, full_name, employee_id)), group_design_number:group_design_numbers(code), orders(id, order_no, status, branch_id)",
-      )
-      .order("created_at", { ascending: false });
-
     // Salespeople (Marketing / Sales Executive): only quotes they created/submitted or for their customers
     const own = await getOwnScope(req);
     if (own && own.quoteIds.size === 0) return res.json([]);
-    if (own) query = query.in("id", ownIds(own.quoteIds));
 
-    let data;
-    if (userOrgId) {
-      // Strictly scope to this organization's quotations
-      const r = await query.eq("organization_id", userOrgId);
-      if (r.error) throw r.error;
-      data = r.data;
-    } else if (!isAdmin && userBranchId) {
-      // This branch's quotations: the quote's own branch, plus quotes with no branch
-      // (e.g. created or revised by HQ/Admin) whose customer belongs to this branch.
+    // This branch's quotations: the quote's own branch, plus quotes with no branch
+    // (e.g. created or revised by HQ/Admin) whose customer belongs to this branch.
+    let branchFilter = null;
+    if (!userOrgId && !isAdmin && userBranchId) {
       const { data: branchOrgs, error: oErr } = await supabase
         .from("organizations")
         .select("id")
         .eq("branch_id", userBranchId);
       if (oErr) throw oErr;
       const orgIds = (branchOrgs || []).map((o) => o.id);
-      const filter = orgIds.length
+      branchFilter = orgIds.length
         ? `branch_id.eq.${userBranchId},and(branch_id.is.null,organization_id.in.(${orgIds.join(",")}))`
         : `branch_id.eq.${userBranchId}`;
-      const r = await query.or(filter);
-      if (r.error) throw r.error;
-      data = r.data;
-    } else {
-      const r = await query;
-      if (r.error) throw r.error;
-      data = r.data;
     }
+
+    // The list leaves out pdf_html (the stored proposal HTML); no list view reads it,
+    // and the share PDF / approval flows load the single quote instead.
+    const LIST_EXCLUDE = ["pdf_html"];
+    const runList = (cols) => {
+      let query = supabase
+        .from("quotations")
+        .select(
+          `${cols}, organizations(*, relationship_manager:employees!organizations_relationship_manager_id_fkey(id, full_name, employee_id)), group_design_number:group_design_numbers(code), orders(id, order_no, status, branch_id)`,
+        )
+        .order("created_at", { ascending: false });
+      if (own) query = query.in("id", ownIds(own.quoteIds));
+      if (userOrgId) return query.eq("organization_id", userOrgId); // strictly this organization's quotations
+      if (branchFilter) return query.or(branchFilter);
+      return query;
+    };
+    let r = await runList(columnsExcept("quotations", LIST_EXCLUDE));
+    if (r.error && isColumnError(r.error)) r = await runList("*");
+    if (r.error) throw r.error;
+    const data = omitKeys(r.data, LIST_EXCLUDE);
     const enrichedQuotes = (data || []).map((q) => {
       let fv = Number(q.final_quote_value) || 0;
       if (fv === 0) {
@@ -4862,6 +4863,172 @@ exports.getShareLink = async (req, res) => {
     }
     res.json({ share_url: `${apiBaseUrl(req)}/api/quotations/${quote.id}/share?t=${token}` });
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// GET /api/quotations/previous-sales-orders?orgId=<id>
+exports.getPreviousSalesOrders = async (req, res) => {
+  const { orgId } = req.query;
+  if (!orgId) {
+    return res.status(400).json({ error: "orgId is required" });
+  }
+
+  try {
+    const { data: ordersData, error: ordErr } = await supabase
+      .from("orders")
+      .select(
+        "id, order_no, quotation_id, organization_id, status, created_at, quotations(id, quotation_no, title, status, final_quote_value, items, metrics_summary, created_at)"
+      )
+      .eq("organization_id", orgId)
+      .neq("status", "Cancelled")
+      .order("created_at", { ascending: false });
+
+    if (ordErr) throw ordErr;
+
+    const results = (ordersData || []).map((ord) => {
+      const q = Array.isArray(ord.quotations) ? ord.quotations[0] : ord.quotations;
+      return {
+        order_id: ord.id,
+        order_no: ord.order_no,
+        quotation_id: ord.quotation_id || q?.id || null,
+        quotation_no: q?.quotation_no || null,
+        title: q?.title || ord.order_no || `Order #${ord.id}`,
+        status: ord.status || q?.status || "Confirmed",
+        final_quote_value: q?.final_quote_value || 0,
+        items_count: Array.isArray(q?.items) ? q.items.length : 0,
+        created_at: ord.created_at || q?.created_at,
+      };
+    });
+
+    // Also include Approved quotations for this org if they don't already have an order row
+    const linkedQuoteIds = new Set(results.map((r) => String(r.quotation_id)).filter(Boolean));
+    const { data: approvedQuotes } = await supabase
+      .from("quotations")
+      .select("id, quotation_no, title, status, final_quote_value, items, created_at")
+      .eq("organization_id", orgId)
+      .eq("status", "Approved")
+      .order("created_at", { ascending: false });
+
+    (approvedQuotes || []).forEach((q) => {
+      if (!linkedQuoteIds.has(String(q.id))) {
+        results.push({
+          order_id: null,
+          order_no: q.quotation_no || `QT-${q.id}`,
+          quotation_id: q.id,
+          quotation_no: q.quotation_no,
+          title: q.title || q.quotation_no || `Quote #${q.id}`,
+          status: q.status,
+          final_quote_value: q.final_quote_value || 0,
+          items_count: Array.isArray(q.items) ? q.items.length : 0,
+          created_at: q.created_at,
+        });
+      }
+    });
+
+    res.json(results);
+  } catch (err) {
+    console.error("[getPreviousSalesOrders]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// GET /api/quotations/previous-sales-orders/:orderId/members?quotationId=<id>
+exports.getPreviousSalesOrderMembers = async (req, res) => {
+  const { orderId } = req.params;
+  const { quotationId } = req.query;
+
+  try {
+    let order = null;
+    let quotation = null;
+
+    if (orderId && orderId !== "quote") {
+      const { data: ord } = await supabase
+        .from("orders")
+        .select("*")
+        .eq("id", orderId)
+        .maybeSingle();
+      order = ord || null;
+    }
+
+    const targetQuoteId = quotationId || order?.quotation_id;
+    if (targetQuoteId) {
+      const { data: q } = await supabase
+        .from("quotations")
+        .select("*")
+        .eq("id", targetQuoteId)
+        .maybeSingle();
+      quotation = q || null;
+    }
+
+    const orgId = order?.organization_id || quotation?.organization_id;
+    if (!orgId) {
+      return res.status(404).json({ error: "Sales order or organization not found" });
+    }
+
+    const [{ data: departments }, { data: members }] = await Promise.all([
+      supabase.from("departments").select("*").eq("organization_id", orgId),
+      supabase.from("registry_members").select("*").eq("organization_id", orgId),
+    ]);
+
+    const deptMap = {};
+    (departments || []).forEach((d) => {
+      deptMap[String(d.id)] = d;
+    });
+
+    const memberIds = (members || []).map((m) => m.id);
+    const latestMeasByMember = {};
+
+    if (memberIds.length > 0) {
+      const { data: measurements } = await supabase
+        .from("measurements")
+        .select("id, member_id, suggested_size, dynamic_data, status, recorded_at")
+        .in("member_id", memberIds)
+        .order("recorded_at", { ascending: false });
+
+      (measurements || []).forEach((m) => {
+        const key = String(m.member_id);
+        if (!latestMeasByMember[key]) {
+          latestMeasByMember[key] = m;
+        }
+      });
+    }
+
+    const prevSelectedIds = new Set(
+      Array.isArray(quotation?.metrics_summary?.selected_members)
+        ? quotation.metrics_summary.selected_members.map((sm) => String(sm.id))
+        : []
+    );
+
+    const enrichedMembers = (members || []).map((m) => {
+      const dept = m.department_id ? deptMap[String(m.department_id)] : null;
+      const latestMeas = latestMeasByMember[String(m.id)] || null;
+      const resolvedDesignation =
+        m.designation || dept?.division || dept?.section || null;
+      return {
+        id: m.id,
+        full_name: m.full_name,
+        admission_no: m.admission_no || null,
+        gender: m.gender || null,
+        department_id: m.department_id || null,
+        department_name: dept?.name || "General",
+        designation: resolvedDesignation,
+        suggested_size: latestMeas?.suggested_size || null,
+        dynamic_data: latestMeas?.dynamic_data || null,
+        measurement_status: latestMeas?.status || null,
+        recorded_at: latestMeas?.recorded_at || null,
+        in_previous_order_subset: prevSelectedIds.size > 0 ? prevSelectedIds.has(String(m.id)) : true,
+      };
+    });
+
+    res.json({
+      order,
+      quotation,
+      departments: departments || [],
+      members: enrichedMembers,
+    });
+  } catch (err) {
+    console.error("[getPreviousSalesOrderMembers]", err.message);
     res.status(500).json({ error: err.message });
   }
 };

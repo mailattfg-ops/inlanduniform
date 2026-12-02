@@ -1,14 +1,22 @@
 const supabase = require('../config/supabase');
 
+function sortProductTypes(list) {
+    return [...(list || [])].sort((a, b) => {
+        const oa = a.display_order != null ? Number(a.display_order) : Number.MAX_SAFE_INTEGER;
+        const ob = b.display_order != null ? Number(b.display_order) : Number.MAX_SAFE_INTEGER;
+        if (oa !== ob) return oa - ob;
+        return Number(a.id || 0) - Number(b.id || 0);
+    });
+}
+
 exports.listProductTypes = async (req, res) => {
     try {
         const { data, error } = await supabase
             .from('product_types')
-            .select('*')
-            .order('name', { ascending: true });
+            .select('*');
 
         if (error) throw error;
-        res.json(data || []);
+        res.json(sortProductTypes(data || []));
     } catch (err) {
         console.error('[ProductTypes] listProductTypes error:', err.message);
         res.status(500).json({ error: err.message });
@@ -22,11 +30,29 @@ exports.createProductType = async (req, res) => {
             return res.status(400).json({ error: 'Product type name is required' });
         }
 
-        const { data, error } = await supabase
+        const { data: existingRows } = await supabase
             .from('product_types')
-            .insert([{ name: name.trim() }])
+            .select('display_order');
+        const maxOrder = (existingRows || []).reduce(
+            (max, r) => Math.max(max, Number(r.display_order) || 0),
+            0
+        );
+
+        let { data, error } = await supabase
+            .from('product_types')
+            .insert([{ name: name.trim(), display_order: maxOrder + 1 }])
             .select()
             .single();
+
+        if (error && (error.code === '42703' || String(error.message || '').includes('display_order'))) {
+            const retry = await supabase
+                .from('product_types')
+                .insert([{ name: name.trim() }])
+                .select()
+                .single();
+            data = retry.data;
+            error = retry.error;
+        }
 
         if (error) {
             if (error.code === '23505') {
@@ -110,6 +136,37 @@ exports.deleteProductType = async (req, res) => {
 
         res.json({ success: true });
     } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+exports.reorderProductTypes = async (req, res) => {
+    try {
+        const { orderedIds } = req.body;
+        if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+            return res.status(400).json({ error: 'orderedIds array is required' });
+        }
+
+        for (let i = 0; i < orderedIds.length; i++) {
+            const id = orderedIds[i];
+            const { error } = await supabase
+                .from('product_types')
+                .update({ display_order: i + 1 })
+                .eq('id', id);
+
+            if (error) {
+                if (error.code === '42703' || String(error.message || '').includes('display_order')) {
+                    return res.status(400).json({
+                        error: 'display_order column missing on product_types. Please run update_product_types_and_display_order.sql migration.'
+                    });
+                }
+                throw error;
+            }
+        }
+
+        res.json({ success: true });
+    } catch (err) {
+        console.error('[ProductTypes] reorderProductTypes error:', err.message);
         res.status(500).json({ error: err.message });
     }
 };

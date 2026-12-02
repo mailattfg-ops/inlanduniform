@@ -29,6 +29,10 @@ router.put('/design-numbers/:id', authMiddleware, checkPermission(['manage_produ
 // Preview or resolve design number based on product + fabrics + trims combination
 router.post('/resolve-design-number', authMiddleware, quotationController.resolveDesignNumber);
 
+// Previous Sales Orders & selective member measurement fetch for repeat orders
+router.get('/previous-sales-orders', authMiddleware, quotationController.getPreviousSalesOrders);
+router.get('/previous-sales-orders/:orderId/members', authMiddleware, quotationController.getPreviousSalesOrderMembers);
+
 
 // Get single quotation details
 router.get('/:id', authMiddleware, quotationController.getQuotationDetails);

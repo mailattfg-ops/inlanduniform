@@ -22,6 +22,7 @@ router.post('/:id/activity', leadController.logActivity);
 router.get('/:id/activities', leadController.getActivities);
 router.delete('/:id/activities/:activityId', leadController.deleteActivity);
 router.get('/:id/stage-history', leadController.getStageHistory);
+router.get('/:id/fulfillment-status', leadController.getFulfillmentStatus);
 
 // Conversion & Legacy Endpoints
 router.post('/:id/convert', leadController.convertLeadToCustomer);

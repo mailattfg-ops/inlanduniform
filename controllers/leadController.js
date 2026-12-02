@@ -497,6 +497,7 @@ async function ensureOrganizationForLead(lead, req, { createPortalCredentials = 
         state: lead.state || null,
         pincode: lead.pincode || null,
         country: lead.country || 'India',
+        google_maps_link: lead.google_maps_link || null,
         user_id: userData ? userData.id : null,
         industry_id: lead.industry_id || 1,
         customer_code: customerCode,
@@ -518,7 +519,7 @@ async function ensureOrganizationForLead(lead, req, { createPortalCredentials = 
             delete orgPayload.contact_number;
             orgPayload.contact_phone = leadPhone;
         }
-        ['contact_title', 'contact_designation', 'contact_person', 'contact_email', 'relationship_manager_id', 'branch_id', 'origin', 'city', 'state', 'pincode', 'country', 'alt_contact_title', 'alt_contact_person', 'alt_contact_designation', 'alt_contact_number', 'alt_phone'].forEach(col => {
+        ['contact_title', 'contact_designation', 'contact_person', 'contact_email', 'relationship_manager_id', 'branch_id', 'origin', 'city', 'state', 'pincode', 'country', 'google_maps_link', 'alt_contact_title', 'alt_contact_person', 'alt_contact_designation', 'alt_contact_number', 'alt_phone'].forEach(col => {
             if (errLower.includes(col)) {
                 delete orgPayload[col];
             }
@@ -2214,6 +2215,307 @@ module.exports = {
 
         } catch (err) {
             console.error('[revertStage] Exception:', err);
+            return res.status(500).json({ error: err.message });
+        }
+    },
+
+    // 13. Get SO-to-Delivery Fulfillment Status for a Lead
+    getFulfillmentStatus: async (req, res) => {
+        const { id } = req.params;
+        const buildDefaultStages = () => ([
+            { key: 'sales_order', label: 'Sales Order', state: 'pending', detail: 'Pending' },
+            { key: 'production', label: 'Production', state: 'pending', detail: 'Pending' },
+            { key: 'packaging', label: 'Packaging', state: 'pending', detail: 'Pending' },
+            { key: 'delivery', label: 'Delivery', state: 'pending', detail: 'Pending' },
+        ]);
+
+        try {
+            const { data: lead, error: leadErr } = await supabase
+                .from('leads')
+                .select('id, name, organization_id, status')
+                .eq('id', id)
+                .maybeSingle();
+
+            if (leadErr) throw leadErr;
+            if (!lead) return res.status(404).json({ error: 'Lead not found.' });
+
+            // Collect matching organization IDs (direct + exact name fallback)
+            const orgIds = new Set();
+            if (lead.organization_id) orgIds.add(lead.organization_id);
+            if (lead.name && lead.name.trim()) {
+                const { data: matchedOrgs } = await supabase
+                    .from('organizations')
+                    .select('id')
+                    .ilike('name', lead.name.trim());
+                (matchedOrgs || []).forEach(o => orgIds.add(o.id));
+            }
+
+            // Collect matching quotation IDs
+            const quotationIds = new Set();
+            const { data: leadQuotes } = await supabase
+                .from('quotations')
+                .select('id')
+                .eq('lead_id', lead.id);
+            (leadQuotes || []).forEach(q => quotationIds.add(q.id));
+
+            if (orgIds.size > 0) {
+                const { data: orgQuotes } = await supabase
+                    .from('quotations')
+                    .select('id')
+                    .in('organization_id', Array.from(orgIds));
+                (orgQuotes || []).forEach(q => quotationIds.add(q.id));
+            }
+
+            if (quotationIds.size === 0) {
+                return res.json({
+                    orders: [],
+                    activeOrderSummary: null,
+                    stages: buildDefaultStages(),
+                    timelineEvents: []
+                });
+            }
+
+            const { data: orders, error: ordersErr } = await supabase
+                .from('orders')
+                .select('*, quotations(id, quotation_no, title, expected_delivery_date)')
+                .in('quotation_id', Array.from(quotationIds))
+                .order('created_at', { ascending: false });
+
+            if (ordersErr) throw ordersErr;
+            if (!orders || orders.length === 0) {
+                return res.json({
+                    orders: [],
+                    activeOrderSummary: null,
+                    stages: buildDefaultStages(),
+                    timelineEvents: []
+                });
+            }
+
+            const orderIds = orders.map(o => o.id);
+
+            const [jcRes, dcRes, logsRes] = await Promise.all([
+                supabase
+                    .from('job_cards')
+                    .select('id, job_card_no, order_id, item_name, quantity, status, created_at, updated_at')
+                    .in('order_id', orderIds),
+                supabase
+                    .from('delivery_challans')
+                    .select('id, dc_no, order_id, dispatch_date, vehicle_no, transporter_name, total_packages, notes, created_at')
+                    .in('order_id', orderIds)
+                    .order('created_at', { ascending: false }),
+                supabase
+                    .from('record_activity_logs')
+                    .select('id, entity_id, action, performed_by_name, details, created_at')
+                    .eq('entity_type', 'Order')
+                    .in('entity_id', orderIds)
+                    .order('created_at', { ascending: false })
+            ]);
+
+            const jobCards = jcRes.data || [];
+            const deliveryChallans = dcRes.data || [];
+            const orderLogs = logsRes.data || [];
+
+            let subJobCards = [];
+            if (jobCards.length > 0) {
+                const { data: scData } = await supabase
+                    .from('sub_job_cards')
+                    .select('id, sub_card_no, job_card_id, stage, batch_size, created_at, updated_at')
+                    .in('job_card_id', jobCards.map(jc => jc.id));
+                subJobCards = scData || [];
+            }
+
+            const computeOrderFulfillment = (order) => {
+                const orderStatus = String(order.status || '').toLowerCase();
+                const orderJcs = jobCards.filter(jc => jc.order_id === order.id);
+                const jcIdSet = new Set(orderJcs.map(jc => jc.id));
+                const orderSubCards = subJobCards.filter(sc => jcIdSet.has(sc.job_card_id));
+                const orderDCs = deliveryChallans.filter(dc => dc.order_id === order.id);
+
+                const isApprovedOrBeyond = [
+                    'corporate accepted', 'placed', 'in production', 'ready for dispatch',
+                    'packed', 'partially packed', 'dispatched', 'shipped', 'partially shipped', 'delivered'
+                ].includes(orderStatus) || orderJcs.length > 0 || orderDCs.length > 0;
+
+                const allJcsReady = orderJcs.length > 0 && orderJcs.every(jc =>
+                    ['ready', 'completed'].includes(String(jc.status || '').toLowerCase())
+                );
+
+                const packSt = String(order.packing_status || '').toLowerCase();
+                const shipSt = String(order.shipping_status || order.dispatch_status || '').toLowerCase();
+
+                const isDelivered = orderStatus === 'delivered' || shipSt === 'delivered';
+                const isDispatched = !isDelivered && (
+                    ['shipped', 'dispatched', 'partially shipped'].includes(orderStatus) ||
+                    shipSt.includes('ship') || shipSt.includes('dispatch') || orderDCs.length > 0
+                );
+                const isPostProduction = isDelivered || isDispatched || [
+                    'ready for dispatch', 'packed', 'partially packed'
+                ].includes(orderStatus) || packSt === 'packed' || packSt === 'completed';
+
+                const isProductionActive = !isPostProduction && !allJcsReady && (
+                    ['in production', 'placed', 'corporate accepted'].includes(orderStatus) || orderJcs.length > 0
+                );
+
+                const activeFloorStages = Array.from(new Set(
+                    orderSubCards
+                        .map(sc => sc.stage)
+                        .filter(st => st && ['Cutting', 'Stitching', 'Finishing', 'QC'].includes(st))
+                ));
+
+                const productionDetail = (isPostProduction || allJcsReady)
+                    ? 'Completed'
+                    : activeFloorStages.length > 0
+                        ? activeFloorStages.join(' / ')
+                        : orderJcs.length > 0
+                            ? `${orderJcs.length} Job Card${orderJcs.length > 1 ? 's' : ''}`
+                            : isProductionActive
+                                ? 'Queued'
+                                : 'Pending';
+
+                const isPostPack = isDelivered || isDispatched || packSt === 'packed' || packSt === 'completed';
+                const isPackingActive = !isPostPack && (
+                    ['ready for dispatch', 'packed', 'partially packed'].includes(orderStatus) ||
+                    packSt.includes('part') || packSt === 'packing' ||
+                    orderSubCards.some(sc => String(sc.stage || '').toLowerCase() === 'packing') ||
+                    allJcsReady
+                );
+
+                const packagingDetail = isPostPack
+                    ? 'Packed'
+                    : orderStatus === 'ready for dispatch'
+                        ? 'Ready for Dispatch'
+                        : isPackingActive
+                            ? 'Packing'
+                            : 'Pending';
+
+                const deliveryDetail = isDelivered
+                    ? 'Delivered'
+                    : orderDCs[0]?.dc_no
+                        ? `DC ${orderDCs[0].dc_no}`
+                        : isDispatched
+                            ? 'Dispatched'
+                            : 'Pending';
+
+                const stages = [
+                    {
+                        key: 'sales_order',
+                        label: 'Sales Order',
+                        state: isApprovedOrBeyond ? 'completed' : 'active',
+                        detail: order.status || 'Created'
+                    },
+                    {
+                        key: 'production',
+                        label: 'Production',
+                        state: (isPostProduction || allJcsReady) ? 'completed' : isProductionActive ? 'active' : 'pending',
+                        detail: productionDetail
+                    },
+                    {
+                        key: 'packaging',
+                        label: 'Packaging',
+                        state: isPostPack ? 'completed' : isPackingActive ? 'active' : 'pending',
+                        detail: packagingDetail
+                    },
+                    {
+                        key: 'delivery',
+                        label: 'Delivery',
+                        state: isDelivered ? 'completed' : isDispatched ? 'active' : 'pending',
+                        detail: deliveryDetail
+                    }
+                ];
+
+                const currentStage = stages.find(s => s.state === 'active')
+                    || (isDelivered ? stages[3] : stages[0]);
+
+                return {
+                    id: order.id,
+                    order_no: order.order_no,
+                    quotation_no: order.quotations?.quotation_no || null,
+                    status: order.status,
+                    expected_delivery_date: order.quotations?.expected_delivery_date || null,
+                    created_at: order.created_at,
+                    job_cards_count: orderJcs.length,
+                    ready_job_cards_count: orderJcs.filter(jc => ['ready', 'completed'].includes(String(jc.status || '').toLowerCase())).length,
+                    active_floor_stages: activeFloorStages,
+                    delivery_challans: orderDCs,
+                    current_stage_key: currentStage.key,
+                    current_stage_label: currentStage.label,
+                    current_stage_detail: currentStage.detail,
+                    is_delivered: isDelivered,
+                    stages
+                };
+            };
+
+            const enrichedOrders = orders.map(computeOrderFulfillment);
+            const activeOrderSummary = enrichedOrders[0];
+
+            // Build chronological fulfillment timeline events for SO Converted Deals tab
+            const timelineEvents = [];
+            orders.forEach(o => {
+                timelineEvents.push({
+                    id: `so_created_${o.id}`,
+                    lead_id: lead.id,
+                    stage: 'SO Converted Deals',
+                    activity_type: 'Sales Order',
+                    response_type: 'so_converted',
+                    remarks: `Sales Order #${o.order_no} created (Status: ${o.status || 'Created'}).`,
+                    staff_name: 'System',
+                    created_at: o.created_at
+                });
+            });
+
+            orderLogs.forEach(log => {
+                const order = orders.find(o => o.id === log.entity_id);
+                const orderRef = order ? `#${order.order_no}` : `Order #${log.entity_id}`;
+                let remarks = null;
+                let activityType = 'Order Update';
+                if (log.action === 'ORDER_READY_FOR_DISPATCH') {
+                    activityType = 'Packaging';
+                    remarks = `${orderRef}: All job cards completed production — advanced to Ready for Dispatch.`;
+                } else if (log.action === 'UPDATE_ORDER_STATUS' && log.details?.new_status) {
+                    const ns = log.details.new_status;
+                    activityType = ['Shipped', 'Delivered', 'Dispatched'].includes(ns) ? 'Delivery' : ns === 'In Production' ? 'Production' : 'Sales Order';
+                    remarks = `${orderRef}: Status updated from ${log.details.old_status || 'Previous'} to ${ns}.`;
+                } else if (log.action === 'CORPORATE_REVIEW' && log.details?.new_status) {
+                    activityType = 'Sales Order';
+                    remarks = `${orderRef}: Corporate review — ${log.details.new_status}.`;
+                }
+                if (remarks) {
+                    timelineEvents.push({
+                        id: `so_log_${log.id}`,
+                        lead_id: lead.id,
+                        stage: 'SO Converted Deals',
+                        activity_type: activityType,
+                        response_type: activityType.toLowerCase().replace(/\s+/g, '_'),
+                        remarks,
+                        staff_name: log.performed_by_name || 'System',
+                        created_at: log.created_at
+                    });
+                }
+            });
+
+            deliveryChallans.forEach(dc => {
+                const order = orders.find(o => o.id === dc.order_id);
+                const orderRef = order ? `#${order.order_no}` : `Order #${dc.order_id}`;
+                timelineEvents.push({
+                    id: `so_dc_${dc.id}`,
+                    lead_id: lead.id,
+                    stage: 'SO Converted Deals',
+                    activity_type: 'Delivery',
+                    response_type: 'dispatched',
+                    remarks: `Delivery Challan ${dc.dc_no} issued for ${orderRef}${dc.dispatch_date ? ` (Dispatch: ${dc.dispatch_date})` : ''}${dc.transporter_name ? ` via ${dc.transporter_name}` : ''}.`,
+                    staff_name: 'Dispatch',
+                    created_at: dc.created_at || dc.dispatch_date
+                });
+            });
+
+            return res.json({
+                orders: enrichedOrders,
+                activeOrderSummary,
+                stages: activeOrderSummary.stages,
+                timelineEvents
+            });
+        } catch (err) {
+            console.error('[getFulfillmentStatus] Error:', err);
             return res.status(500).json({ error: err.message });
         }
     }

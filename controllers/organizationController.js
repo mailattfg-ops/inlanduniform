@@ -265,9 +265,45 @@ exports.getOrganizations = async (req, res) => {
       return {};
     });
 
+    // Hydrate missing alt_contact_* and google_maps_link from linked leads (if converted before those fields were copied)
+    const leadFallbackByOrg = {};
+    try {
+      const orgIds = enriched.map((o) => o.id).filter(Boolean);
+      if (orgIds.length > 0) {
+        const { data: linkedLeads } = await supabase
+          .from("leads")
+          .select("id, organization_id, alt_contact_title, alt_contact_person, alt_contact_designation, alt_contact_number, alt_phone, google_maps_link, remarks")
+          .in("organization_id", orgIds);
+
+        (linkedLeads || []).forEach((l) => {
+          if (!l.organization_id) return;
+          const altRemark = Array.isArray(l.remarks)
+            ? l.remarks.find((r) => r && r.type === "alt_contact")
+            : null;
+          const altPhone =
+            l.alt_contact_number ||
+            l.alt_phone ||
+            altRemark?.alt_contact_number ||
+            altRemark?.alt_phone ||
+            null;
+          leadFallbackByOrg[l.organization_id] = {
+            alt_contact_title: l.alt_contact_title || altRemark?.alt_contact_title || null,
+            alt_contact_person: l.alt_contact_person || altRemark?.alt_contact_person || null,
+            alt_contact_designation: l.alt_contact_designation || altRemark?.alt_contact_designation || null,
+            alt_contact_number: altPhone,
+            google_maps_link: l.google_maps_link || null,
+          };
+        });
+      }
+    } catch (leadHydrateErr) {
+      console.warn("[getOrganizations] Lead fallback hydration warning:", leadHydrateErr.message);
+    }
+
     enriched = enriched.map((o) => {
       const resolvedNum = o.contact_number || o.contact_phone || o.phone || null;
       const resolvedEmail = o.contact_email || o.email || null;
+      const lf = leadFallbackByOrg[o.id] || {};
+      const resolvedAltNum = o.alt_contact_number || o.alt_phone || lf.alt_contact_number || null;
       return {
         ...o,
         contact_number: resolvedNum,
@@ -275,6 +311,12 @@ exports.getOrganizations = async (req, res) => {
         phone: resolvedNum,
         contact_email: resolvedEmail,
         email: resolvedEmail,
+        alt_contact_title: o.alt_contact_title || lf.alt_contact_title || null,
+        alt_contact_person: o.alt_contact_person || lf.alt_contact_person || null,
+        alt_contact_designation: o.alt_contact_designation || lf.alt_contact_designation || null,
+        alt_contact_number: resolvedAltNum,
+        alt_phone: resolvedAltNum,
+        google_maps_link: o.google_maps_link || lf.google_maps_link || null,
         is_b2b: Boolean(o.is_b2b || (o.gst_number && String(o.gst_number).trim() !== '')),
         last_proforma_date: lastInvoiceDates[o.id] || null,
         last_invoice_date: lastInvoiceDates[o.id] || null,
@@ -485,6 +527,7 @@ exports.createOrganization = async (req, res) => {
       state: state ? String(state).trim() : null,
       pincode: resolvedPincode,
       country: country ? String(country).trim() : 'India',
+      ...(req.body.google_maps_link ? { google_maps_link: String(req.body.google_maps_link).trim() } : {}),
       contact_number: cleanPhone,
       user_id: userData.id,
       industry_id: industry_id || 1, // Default to 1 (School) for backward compatibility
@@ -681,6 +724,9 @@ exports.updateOrganization = async (req, res) => {
     if (address !== undefined) updatePayload.address = address ? String(address).trim() : null;
     if (city !== undefined) updatePayload.city = city ? String(city).trim() : null;
     if (state !== undefined) updatePayload.state = state ? String(state).trim() : null;
+    if (req.body.google_maps_link !== undefined) {
+      updatePayload.google_maps_link = req.body.google_maps_link ? String(req.body.google_maps_link).trim() : null;
+    }
     if (pincode !== undefined) {
       const p = pincode ? String(pincode).trim() : null;
       updatePayload.pincode = p;

@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const inventoryController = require('../controllers/inventoryController');
+const { storeImages } = require('../utils/imageStorage'); // embedded pictures -> Supabase Storage links
 const { authMiddleware, checkPermission } = require('../middleware/authMiddleware');
 
 // All inventory routes require auth
@@ -11,21 +12,21 @@ const requireAdmin = checkPermission(['manage_system']);
 
 // Fabrics
 router.get('/fabrics', inventoryController.fabrics.list);
-router.post('/fabrics', requireAdmin, inventoryController.fabrics.create);
-router.put('/fabrics/:id', requireAdmin, inventoryController.fabrics.update);
-router.delete('/fabrics/:id', requireAdmin, inventoryController.fabrics.delete);
+router.post('/fabrics', requireAdmin, storeImages('fabrics'), inventoryController.fabrics.create);
+router.put('/fabrics/:id', requireAdmin, storeImages('fabrics'), inventoryController.fabrics.update);
+router.delete('/fabrics/:id', requireAdmin, storeImages('fabrics'), inventoryController.fabrics.delete);
 
 // Buttons
 router.get('/buttons', inventoryController.buttons.list);
-router.post('/buttons', requireAdmin, inventoryController.buttons.create);
-router.put('/buttons/:id', requireAdmin, inventoryController.buttons.update);
-router.delete('/buttons/:id', requireAdmin, inventoryController.buttons.delete);
+router.post('/buttons', requireAdmin, storeImages('buttons'), inventoryController.buttons.create);
+router.put('/buttons/:id', requireAdmin, storeImages('buttons'), inventoryController.buttons.update);
+router.delete('/buttons/:id', requireAdmin, storeImages('buttons'), inventoryController.buttons.delete);
 
 // Threads
 router.get('/threads', inventoryController.threads.list);
-router.post('/threads', requireAdmin, inventoryController.threads.create);
-router.put('/threads/:id', requireAdmin, inventoryController.threads.update);
-router.delete('/threads/:id', requireAdmin, inventoryController.threads.delete);
+router.post('/threads', requireAdmin, storeImages('threads'), inventoryController.threads.create);
+router.put('/threads/:id', requireAdmin, storeImages('threads'), inventoryController.threads.update);
+router.delete('/threads/:id', requireAdmin, storeImages('threads'), inventoryController.threads.delete);
 
 // Trim Categories (Dynamic Trims Master)
 router.get('/trim-categories', inventoryController.trimCategories.list);
@@ -41,9 +42,9 @@ router.delete('/accessory-categories/:id', inventoryController.accessoryCategori
 
 // Unified Trims Catalog & Items
 router.get('/trims', inventoryController.trims.list);
-router.post('/trims', requireAdmin, inventoryController.trims.create);
-router.put('/trims/:id', requireAdmin, inventoryController.trims.update);
-router.delete('/trims/:id', requireAdmin, inventoryController.trims.delete);
+router.post('/trims', requireAdmin, storeImages('trims'), inventoryController.trims.create);
+router.put('/trims/:id', requireAdmin, storeImages('trims'), inventoryController.trims.update);
+router.delete('/trims/:id', requireAdmin, storeImages('trims'), inventoryController.trims.delete);
 
 
 

@@ -16,6 +16,10 @@ router.get(
   orderController.getMaterialFeasibility,
 );
 
+// Carton & Per-Person Packet Packing Manifest
+router.get("/:id/packing-manifest", authMiddleware, orderController.getPackingManifest);
+router.put("/:id/packing-manifest", authMiddleware, orderController.savePackingManifest);
+
 // Get single order details
 router.get("/:id", authMiddleware, orderController.getOrderDetails);
 

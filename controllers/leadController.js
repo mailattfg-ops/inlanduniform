@@ -2277,7 +2277,7 @@ module.exports = {
 
             const { data: orders, error: ordersErr } = await supabase
                 .from('orders')
-                .select('*, quotations(id, quotation_no, title, expected_delivery_date)')
+                .select('*, quotations(id, quotation_no, title, expected_delivery_date, quotation_items(id, size_breakdown))')
                 .in('quotation_id', Array.from(quotationIds))
                 .order('created_at', { ascending: false });
 
@@ -2352,7 +2352,12 @@ module.exports = {
                     'ready for dispatch', 'packed', 'partially packed'
                 ].includes(orderStatus) || packSt === 'packed' || packSt === 'completed';
 
-                const isProductionActive = !isPostProduction && !allJcsReady && (
+                const qItems = Array.isArray(order.quotations?.quotation_items) ? order.quotations.quotation_items : [];
+                const isSetFabricOnlyOrder = qItems.length > 0 && qItems.every(qi =>
+                    qi.size_breakdown?.is_set_fabric === true || qi.size_breakdown?.item_kind === 'SET_FABRIC'
+                );
+
+                const isProductionActive = !isSetFabricOnlyOrder && !isPostProduction && !allJcsReady && (
                     ['in production', 'placed', 'corporate accepted'].includes(orderStatus) || orderJcs.length > 0
                 );
 
@@ -2362,22 +2367,25 @@ module.exports = {
                         .filter(st => st && ['Cutting', 'Stitching', 'Finishing', 'QC'].includes(st))
                 ));
 
-                const productionDetail = (isPostProduction || allJcsReady)
-                    ? 'Completed'
-                    : activeFloorStages.length > 0
-                        ? activeFloorStages.join(' / ')
-                        : orderJcs.length > 0
-                            ? `${orderJcs.length} Job Card${orderJcs.length > 1 ? 's' : ''}`
-                            : isProductionActive
-                                ? 'Queued'
-                                : 'Pending';
+                const productionDetail = isSetFabricOnlyOrder
+                    ? (isApprovedOrBeyond ? 'Fabric Set (Direct)' : 'Pending')
+                    : (isPostProduction || allJcsReady)
+                        ? 'Completed'
+                        : activeFloorStages.length > 0
+                            ? activeFloorStages.join(' / ')
+                            : orderJcs.length > 0
+                                ? `${orderJcs.length} Job Card${orderJcs.length > 1 ? 's' : ''}`
+                                : isProductionActive
+                                    ? 'Queued'
+                                    : 'Pending';
 
                 const isPostPack = isDelivered || isDispatched || packSt === 'packed' || packSt === 'completed';
                 const isPackingActive = !isPostPack && (
                     ['ready for dispatch', 'packed', 'partially packed'].includes(orderStatus) ||
                     packSt.includes('part') || packSt === 'packing' ||
                     orderSubCards.some(sc => String(sc.stage || '').toLowerCase() === 'packing') ||
-                    allJcsReady
+                    allJcsReady ||
+                    (isSetFabricOnlyOrder && isApprovedOrBeyond)
                 );
 
                 const packagingDetail = isPostPack
@@ -2385,7 +2393,7 @@ module.exports = {
                     : orderStatus === 'ready for dispatch'
                         ? 'Ready for Dispatch'
                         : isPackingActive
-                            ? 'Packing'
+                            ? (isSetFabricOnlyOrder ? 'Carton Packing' : 'Packing')
                             : 'Pending';
 
                 const deliveryDetail = isDelivered
@@ -2406,7 +2414,7 @@ module.exports = {
                     {
                         key: 'production',
                         label: 'Production',
-                        state: (isPostProduction || allJcsReady) ? 'completed' : isProductionActive ? 'active' : 'pending',
+                        state: (isSetFabricOnlyOrder && isApprovedOrBeyond) || isPostProduction || allJcsReady ? 'completed' : isProductionActive ? 'active' : 'pending',
                         detail: productionDetail
                     },
                     {

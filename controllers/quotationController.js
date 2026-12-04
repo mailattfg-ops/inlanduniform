@@ -4103,7 +4103,7 @@ exports.logQuotationFollowUp = async (req, res) => {
 
     const { data: quotation, error: fetchErr } = await supabase
       .from('quotations')
-      .select('id, quotation_no, status, metrics_summary, organization_id')
+      .select('id, quotation_no, status, metrics_summary, organization_id, lead_id')
       .eq('id', id)
       .single();
 
@@ -4354,7 +4354,7 @@ exports.saveDealItemRemarks = async (req, res) => {
 
     const { data: quotation, error: fetchErr } = await supabase
       .from('quotations')
-      .select('id, quotation_no, status, metrics_summary, organization_id')
+      .select('id, quotation_no, status, metrics_summary, organization_id, lead_id')
       .eq('id', id)
       .single();
 
@@ -4405,9 +4405,38 @@ exports.saveDealItemRemarks = async (req, res) => {
       return res.status(500).json({ error: 'Failed to update quotation with item remarks' });
     }
 
+    // Ensure linked lead(s) are advanced to 'Deals' if still at an earlier stage
+    try {
+      let matchedLeads = [];
+      if (quotation.lead_id) {
+        const { data: leadById } = await supabase
+          .from('leads')
+          .select('id, status')
+          .eq('id', quotation.lead_id);
+        if (leadById) matchedLeads = leadById;
+      } else if (quotation.organization_id) {
+        const { data: leadsByOrg } = await supabase
+          .from('leads')
+          .select('id, status')
+          .eq('organization_id', quotation.organization_id);
+        if (leadsByOrg) matchedLeads = leadsByOrg;
+      }
+
+      for (const ml of matchedLeads) {
+        if (ml.status !== 'SO Converted Deals' && ml.status !== 'SO Converted' && ml.status !== 'Deals') {
+          await supabase
+            .from('leads')
+            .update({ status: 'Deals', updated_at: now })
+            .eq('id', ml.id);
+        }
+      }
+    } catch (leadSyncErr) {
+      console.warn('[saveDealItemRemarks] Lead stage sync warning:', leadSyncErr.message);
+    }
+
     return res.json({
       success: true,
-      message: 'Item remarks saved successfully. Deal is now in SO Draft stage.',
+      message: 'Item remarks saved successfully. Deal is now in Draft stage.',
       data: updatedQuote
     });
   } catch (err) {
@@ -4423,7 +4452,7 @@ exports.submitSoToBm = async (req, res) => {
 
     const { data: quotation, error: fetchErr } = await supabase
       .from('quotations')
-      .select('id, quotation_no, status, metrics_summary, organization_id')
+      .select('id, quotation_no, status, metrics_summary, organization_id, lead_id')
       .eq('id', id)
       .single();
 
@@ -4487,7 +4516,7 @@ exports.bmApproveSo = async (req, res) => {
 
     const { data: quotation, error: fetchErr } = await supabase
       .from('quotations')
-      .select('id, quotation_no, status, metrics_summary, organization_id')
+      .select('id, quotation_no, status, metrics_summary, organization_id, lead_id')
       .eq('id', id)
       .single();
 
@@ -4543,7 +4572,7 @@ exports.submitSoToCorporate = async (req, res) => {
 
     const { data: quotation, error: fetchErr } = await supabase
       .from('quotations')
-      .select('id, quotation_no, status, metrics_summary, organization_id')
+      .select('id, quotation_no, status, metrics_summary, organization_id, lead_id')
       .eq('id', id)
       .single();
 

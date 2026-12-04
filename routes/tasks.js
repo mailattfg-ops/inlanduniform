@@ -6,6 +6,7 @@ const { authMiddleware } = require('../middleware/authMiddleware');
 router.use(authMiddleware);
 
 router.get('/', taskController.listTasks);
+router.get('/assignable-staff', taskController.listAssignableStaff);
 router.post('/', taskController.createTask);
 router.delete('/history', taskController.clearHistory);
 router.patch('/:id/toggle', taskController.toggleTask);

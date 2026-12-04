@@ -1703,6 +1703,12 @@ exports.createJobCardFromOrder = async (req, res) => {
         .json({ error: "Order ID and Item Name are required." });
     }
 
+    if (size_breakdown?.is_set_fabric === true || size_breakdown?.item_kind === "SET_FABRIC") {
+      return res.status(400).json({
+        error: "Set Fabric items skip factory job cards and use direct inventory deduction and carton packing.",
+      });
+    }
+
     // Guard against duplicate Job Card creation for the same order and quotation item
     if (item_id && order_id) {
       const { data: existingCards } = await supabase
@@ -3737,9 +3743,13 @@ exports.getEligibleOrdersForJobCards = async (req, res) => {
         };
       });
 
-      const unraisedItems = allItems.filter(
-        (it) => !raisedSet.has(Number(it.id)),
-      );
+      const unraisedItems = allItems.filter((it) => {
+        const sb = it.size_breakdown || {};
+        if (sb.is_set_fabric === true || sb.item_kind === "SET_FABRIC") {
+          return false;
+        }
+        return !raisedSet.has(Number(it.id));
+      });
 
       if (unraisedItems.length > 0) {
         eligible.push({

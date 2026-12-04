@@ -616,6 +616,19 @@ async function checkOrderMaterialFeasibility(orderId) {
         continue; // Skip garment attachment/trims calculation for standalone fabrics
       }
 
+      // --- SET FABRIC RESOLUTION (Direct Fabric Kit Consumption) ---
+      if (sb.is_set_fabric === true || sb.item_kind === 'SET_FABRIC') {
+        const fabricTotals = Array.isArray(sb.set_fabric?.fabric_totals) ? sb.set_fabric.fabric_totals : [];
+        for (const ft of fabricTotals) {
+          const ftId = ft.fabric_id;
+          const ftMeters = parseFloat(ft.total_meters || 0);
+          if (ftId && ftMeters > 0) {
+            accumulate(requiredFabrics, ftId, ftMeters);
+          }
+        }
+        continue; // Skip garment stitching/trims calculation for Set Fabric kits
+      }
+
       // --- FABRIC RESOLUTION (STRICT: ONLY CONFIGURED FABRICS, NO RANDOM GUESSES) ---
       const fabricId = 
         item.fabric_id || 

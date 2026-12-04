@@ -7,6 +7,8 @@ const { authMiddleware } = require('../middleware/authMiddleware');
 router.use(authMiddleware);
 router.get('/', notificationController.list);
 router.get('/unread-count', notificationController.unreadCount);
+router.get('/recipients', notificationController.listRecipients);
+router.post('/send', notificationController.sendMessage);
 router.put('/read-all', notificationController.markAllRead);
 router.put('/:id/read', notificationController.markRead);
 

@@ -1,4 +1,5 @@
 const supabase = require('../config/supabase');
+const { getAssignableSubordinates } = require('../utils/staffDirectory');
 
 const getUserId = (req) => (req.user?.id != null ? String(req.user.id) : null);
 
@@ -147,22 +148,53 @@ exports.listTasks = async (req, res) => {
   }
 };
 
-// POST /api/tasks -> create a personal task for the signed-in user
+// GET /api/tasks/assignable-staff -> subordinates under the signed-in user
+exports.listAssignableStaff = async (req, res) => {
+  const userId = getUserId(req);
+  if (!userId) return res.status(401).json({ error: 'Not signed in' });
+  try {
+    const staff = await getAssignableSubordinates(req.user);
+    res.json({ staff });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// POST /api/tasks -> create a personal task or assign one to a subordinate
 exports.createTask = async (req, res) => {
   const userId = getUserId(req);
   if (!userId) return res.status(401).json({ error: 'Not signed in' });
 
-  const { title, description, category, priority, due_date, link } = req.body || {};
+  const { title, description, category, priority, due_date, link, assignee_id } = req.body || {};
   if (!title || !String(title).trim()) {
     return res.status(400).json({ error: 'Task title is required' });
   }
 
   try {
-    const payload = {
-      user_id: userId,
+    let targetUserId = userId;
+    let assignedById = null;
+    let assignedByName = null;
+
+    if (assignee_id && String(assignee_id) !== userId) {
+      const subordinates = await getAssignableSubordinates(req.user);
+      const target = subordinates.find((s) => String(s.id) === String(assignee_id));
+      if (!target) {
+        return res.status(403).json({
+          error: 'You can only assign tasks to lower-hierarchy staff under you.',
+        });
+      }
+      targetUserId = String(target.id);
+      assignedById = userId;
+      const actorName = req.user?.fullName || req.user?.full_name || req.user?.email || 'Manager';
+      const actorDesig = req.user?.designation || req.user?.role || '';
+      assignedByName = actorDesig ? `${actorName} (${actorDesig})` : actorName;
+    }
+
+    const basePayload = {
+      user_id: targetUserId,
       title: String(title).trim(),
       description: description ? String(description).trim() : null,
-      category: category || 'personal',
+      category: category || (assignedById ? 'assigned' : 'personal'),
       priority: ['urgent', 'high', 'normal'].includes(String(priority).toLowerCase())
         ? String(priority).toLowerCase()
         : 'normal',
@@ -173,13 +205,47 @@ exports.createTask = async (req, res) => {
       completed_at: null,
     };
 
-    const { data, error } = await supabase
+    const fullPayload = assignedById
+      ? { ...basePayload, assigned_by_id: assignedById, assigned_by_name: assignedByName }
+      : basePayload;
+
+    let { data, error } = await supabase
       .from('user_tasks')
-      .insert([payload])
+      .insert([fullPayload])
       .select()
       .single();
 
+    if (error && assignedById && String(error.message || '').toLowerCase().includes('assigned_by')) {
+      const fallback = await supabase
+        .from('user_tasks')
+        .insert([basePayload])
+        .select()
+        .single();
+      data = fallback.data;
+      error = fallback.error;
+    }
+
     if (error) throw error;
+
+    // Notify assignee when a task is delegated to them
+    if (assignedById && targetUserId !== userId) {
+      try {
+        await supabase.from('notifications').insert([{
+          recipient_id: targetUserId,
+          type: 'task_assigned',
+          title: `New Task Assigned: ${basePayload.title}`,
+          message: basePayload.description || `Assigned by ${assignedByName}`,
+          link: null,
+          entity_type: 'user_task',
+          entity_id: String(data.id),
+          actor_id: userId,
+          actor_name: assignedByName,
+        }]);
+      } catch (nErr) {
+        console.warn('Task assignment notification warning:', nErr.message);
+      }
+    }
+
     res.status(201).json(data);
   } catch (err) {
     res.status(500).json({ error: err.message });

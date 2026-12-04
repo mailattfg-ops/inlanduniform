@@ -44,7 +44,7 @@ exports.createDeliveryChallan = async (req, res) => {
         let targetBranchId = branch_id || req.user?.branchId || null;
         const { data: orderRecord } = await supabase
             .from('orders')
-            .select('id, order_no, quotation_id, branch_id, quotations(id, quotation_no, title, final_quote_value, organizations(name, address))')
+            .select('id, order_no, quotation_id, branch_id, packing_manifest, quotations(id, quotation_no, title, final_quote_value, organizations(name, address))')
             .eq('id', order_id)
             .maybeSingle();
 

@@ -986,3 +986,168 @@ exports.notifyCustomer = async (req, res) => {
     }
 };
 
+// 8. Get Carton & Per-Person Packet Packing Manifest for an Order
+exports.getPackingManifest = async (req, res) => {
+    try {
+        const safeOrderId = toSafeInt(req.params.id);
+        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
+
+        const { data: order, error } = await supabase
+            .from('orders')
+            .select('id, order_no, status, quotation_id, packing_status, packing_manifest, quotations(id, quotation_no, title, organization_id, organizations(id, name), quotation_items(*))')
+            .eq('id', safeOrderId)
+            .single();
+
+        let resolvedOrder = order;
+        if (error) {
+            // Fallback if packing_manifest / packing_status columns are not migrated yet
+            const fb = await supabase
+                .from('orders')
+                .select('id, order_no, status, quotation_id, quotations(id, quotation_no, title, organization_id, organizations(id, name), quotation_items(*))')
+                .eq('id', safeOrderId)
+                .single();
+            if (fb.error || !fb.data) {
+                return res.status(404).json({ error: 'Order not found.' });
+            }
+            resolvedOrder = fb.data;
+        }
+
+        const qItems = Array.isArray(resolvedOrder.quotations?.quotation_items)
+            ? resolvedOrder.quotations.quotation_items
+            : [];
+        const orgId = resolvedOrder.quotations?.organization_id;
+
+        let members = [];
+        if (orgId) {
+            const { data: memRows } = await supabase
+                .from('registry_members')
+                .select('id, full_name, department, designation')
+                .eq('organization_id', orgId)
+                .order('id', { ascending: true });
+            members = memRows || [];
+        }
+
+        // Check activity log fallback if column didn't exist
+        let manifest = resolvedOrder.packing_manifest || null;
+        if (!manifest) {
+            const { data: latestPackLog } = await supabase
+                .from('record_activity_logs')
+                .select('details')
+                .eq('entity_type', 'Order')
+                .eq('entity_id', safeOrderId)
+                .eq('action', 'UPDATE_PACKING_MANIFEST')
+                .order('created_at', { ascending: false })
+                .limit(1)
+                .maybeSingle();
+            if (latestPackLog?.details?.packing_manifest) {
+                manifest = latestPackLog.details.packing_manifest;
+            }
+        }
+
+        res.json({
+            order_id: resolvedOrder.id,
+            order_no: resolvedOrder.order_no,
+            status: resolvedOrder.status,
+            packing_status: resolvedOrder.packing_status || (manifest ? 'Packed' : 'Pending'),
+            packing_manifest: manifest,
+            quotation_no: resolvedOrder.quotations?.quotation_no || null,
+            organization_name: resolvedOrder.quotations?.organizations?.name || null,
+            items: qItems,
+            members
+        });
+    } catch (err) {
+        console.error('[OrderController] getPackingManifest error:', err.message);
+        res.status(500).json({ error: err.message });
+    }
+};
+
+// 9. Save Carton & Per-Person Packet Packing Manifest for an Order
+exports.savePackingManifest = async (req, res) => {
+    try {
+        const safeOrderId = toSafeInt(req.params.id);
+        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
+
+        const { packing_manifest, packing_status = 'Packed', mark_ready_for_dispatch = false } = req.body || {};
+        if (!packing_manifest || typeof packing_manifest !== 'object') {
+            return res.status(400).json({ error: 'Valid packing_manifest payload is required.' });
+        }
+
+        const { data: order, error: fetchErr } = await supabase
+            .from('orders')
+            .select('id, order_no, status')
+            .eq('id', safeOrderId)
+            .single();
+
+        if (fetchErr || !order) {
+            return res.status(404).json({ error: 'Order not found.' });
+        }
+
+        const now = new Date().toISOString();
+        const updatePayload = {
+            packing_manifest,
+            packing_status,
+            updated_at: now
+        };
+
+        if (
+            mark_ready_for_dispatch &&
+            packing_status === 'Packed' &&
+            ['Corporate Accepted', 'Placed', 'In Production'].includes(order.status)
+        ) {
+            updatePayload.status = 'Ready for Dispatch';
+        }
+
+        const { data: updated, error: updErr } = await supabase
+            .from('orders')
+            .update(updatePayload)
+            .eq('id', safeOrderId)
+            .select()
+            .single();
+
+        if (updErr) {
+            const msg = String(updErr.message || '').toLowerCase();
+            if (msg.includes('packing_manifest') || msg.includes('packing_status')) {
+                // Fallback status update only if packing columns aren't migrated yet
+                if (updatePayload.status) {
+                    await supabase
+                        .from('orders')
+                        .update({ status: updatePayload.status, updated_at: now })
+                        .eq('id', safeOrderId);
+                }
+            } else {
+                throw updErr;
+            }
+        }
+
+        try {
+            await supabase.from('record_activity_logs').insert([{
+                entity_type: 'Order',
+                entity_id: safeOrderId,
+                action: 'UPDATE_PACKING_MANIFEST',
+                performed_by: toSafeInt(req.user?.id),
+                performed_by_name: req.user?.fullName || req.user?.email || null,
+                details: {
+                    order_no: order.order_no,
+                    packing_status,
+                    total_cartons: packing_manifest.total_cartons || 0,
+                    total_packets: packing_manifest.total_packets || 0,
+                    packing_manifest
+                }
+            }]);
+        } catch (logErr) {
+            console.warn('[OrderController] Packing log warning:', logErr.message);
+        }
+
+        res.json({
+            success: true,
+            order_id: safeOrderId,
+            packing_status,
+            packing_manifest,
+            order: updated || { ...order, ...updatePayload }
+        });
+    } catch (err) {
+        console.error('[OrderController] savePackingManifest error:', err.message);
+        res.status(500).json({ error: err.message });
+    }
+};
+

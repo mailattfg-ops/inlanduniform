@@ -11,9 +11,14 @@ CREATE TABLE IF NOT EXISTS public.user_tasks (
   link TEXT,
   is_completed BOOLEAN NOT NULL DEFAULT false,
   completed_at TIMESTAMPTZ,
+  assigned_by_id TEXT,
+  assigned_by_name TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.user_tasks ADD COLUMN IF NOT EXISTS assigned_by_id TEXT;
+ALTER TABLE public.user_tasks ADD COLUMN IF NOT EXISTS assigned_by_name TEXT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_user_tasks_user_source_key
   ON public.user_tasks (user_id, source_key)

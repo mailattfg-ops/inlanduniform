@@ -131,6 +131,22 @@ function capitalizeFirstChar(str) {
     return str.replace(/^(\s*)([a-z])/, (_, ws, ch) => ws + ch.toUpperCase());
 }
 
+const LOG_DELETE_WINDOW_MS = 10 * 60 * 1000;
+
+function isAdminUser(reqUser) {
+    if (!reqUser) return false;
+    const role = String(reqUser.role || '').trim().toLowerCase();
+    const perms = Array.isArray(reqUser.permissions) ? reqUser.permissions : [];
+    return role === 'admin' || role === 'super admin' || role === 'superadmin' || role === 'administrator' || perms.includes('all');
+}
+
+function isWithinDeleteWindow(createdAt) {
+    if (!createdAt) return false;
+    const ts = new Date(createdAt).getTime();
+    if (isNaN(ts)) return false;
+    return Date.now() - ts <= LOG_DELETE_WINDOW_MS;
+}
+
 function isManualActivityLog(act) {
     if (!act) return false;
     if (act.metadata?.is_custom_log === true || act.is_custom_log === true) return true;
@@ -1780,6 +1796,7 @@ module.exports = {
 
             // If relational table query succeeds, return rows formatted
             if (!error && data && data.length > 0) {
+                const isAdmin = isAdminUser(req.user);
                 const formatted = data.map(act => {
                     const isLastLog = Boolean(latestActRow && String(act.id) === String(latestActRow.id));
                     const isManual = isManualActivityLog(act);
@@ -1791,7 +1808,7 @@ module.exports = {
                         activity_type: act.activity_type,
                         is_custom_log: isManual,
                         is_last_log: isLastLog,
-                        can_delete: Boolean(isLastLog && isManual && isOwner),
+                        can_delete: isAdmin ? true : Boolean(isLastLog && isManual && isOwner && isWithinDeleteWindow(act.created_at)),
                         response_type: act.response_type,
                         response: act.response_type,
                         outcome: act.outcome || act.response_type,
@@ -1838,6 +1855,7 @@ module.exports = {
                 }
             }
 
+            const isAdmin = isAdminUser(req.user);
             const formatted = remarks.map((r, i) => {
                 const isLastLog = Boolean(
                     globalLatestRemark &&
@@ -1845,6 +1863,7 @@ module.exports = {
                 );
                 const isManual = isManualActivityLog(r);
                 const isOwner = isSameLogAuthor(r, req.user);
+                const createdAtVal = r.created_at || (r.date ? `${r.date} ${r.time || ''}` : null);
                 return {
                     id: r.id || i,
                     lead_id: id,
@@ -1852,7 +1871,7 @@ module.exports = {
                     activity_type: r.activity_type || r.response_type || 'Note',
                     is_custom_log: isManual,
                     is_last_log: isLastLog,
-                    can_delete: Boolean(isLastLog && isManual && isOwner),
+                    can_delete: isAdmin ? true : Boolean(isLastLog && isManual && isOwner && isWithinDeleteWindow(createdAtVal)),
                     response_type: r.response_type || r.response || r.outcome,
                     response: r.response || r.response_type || r.outcome,
                     outcome: r.outcome || r.response_type,
@@ -1895,7 +1914,9 @@ module.exports = {
             if (leadErr) throw leadErr;
             if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
-            // Check relational lead_activities table for the true global latest log on this lead
+            const isAdmin = isAdminUser(req.user);
+
+            // Check relational lead_activities table
             const { data: latestActRow, error: latestErr } = await supabase
                 .from('lead_activities')
                 .select('*')
@@ -1908,20 +1929,40 @@ module.exports = {
             if (latestErr) throw latestErr;
 
             if (latestActRow) {
-                if (String(latestActRow.id) !== String(activityId)) {
-                    return res.status(400).json({ error: 'Only the last entered log can be deleted.' });
-                }
-                if (!isManualActivityLog(latestActRow)) {
-                    return res.status(403).json({ error: 'Only manually entered logs can be deleted.' });
-                }
-                if (!isSameLogAuthor(latestActRow, req.user)) {
-                    return res.status(403).json({ error: 'Only the person who entered this log can delete it.' });
+                let targetAct = latestActRow;
+                if (isAdmin) {
+                    if (String(latestActRow.id) !== String(activityId)) {
+                        const { data: anyActRow, error: anyActErr } = await supabase
+                            .from('lead_activities')
+                            .select('*')
+                            .eq('id', activityId)
+                            .eq('lead_id', id)
+                            .maybeSingle();
+                        if (anyActErr) throw anyActErr;
+                        if (!anyActRow) {
+                            return res.status(404).json({ error: 'Log entry not found' });
+                        }
+                        targetAct = anyActRow;
+                    }
+                } else {
+                    if (String(latestActRow.id) !== String(activityId)) {
+                        return res.status(400).json({ error: 'Only the last entered log can be deleted.' });
+                    }
+                    if (!isManualActivityLog(latestActRow)) {
+                        return res.status(403).json({ error: 'Only manually entered logs can be deleted.' });
+                    }
+                    if (!isSameLogAuthor(latestActRow, req.user)) {
+                        return res.status(403).json({ error: 'Only the person who entered this log can delete it.' });
+                    }
+                    if (!isWithinDeleteWindow(latestActRow.created_at)) {
+                        return res.status(403).json({ error: 'Manual log entries can only be deleted within 10 minutes of creation.' });
+                    }
                 }
 
                 const { error: delErr } = await supabase
                     .from('lead_activities')
                     .delete()
-                    .eq('id', latestActRow.id)
+                    .eq('id', targetAct.id)
                     .eq('lead_id', id);
 
                 if (delErr) throw delErr;
@@ -1929,7 +1970,7 @@ module.exports = {
                 // Synchronize remarks JSONB on leads
                 const currentRemarks = Array.isArray(lead.remarks) ? [...lead.remarks] : [];
                 if (currentRemarks.length > 0) {
-                    const targetRemarkId = latestActRow.metadata?.remark_entry_id;
+                    const targetRemarkId = targetAct.metadata?.remark_entry_id;
                     let removeIdx = -1;
                     if (targetRemarkId) {
                         removeIdx = currentRemarks.findIndex(r => String(r.id) === String(targetRemarkId));
@@ -1938,7 +1979,7 @@ module.exports = {
                         for (let i = currentRemarks.length - 1; i >= 0; i--) {
                             const r = currentRemarks[i];
                             const rNotes = String(r.text || r.remarks || r.notes || '').trim();
-                            if (rNotes === String(latestActRow.notes || '').trim() && (!r.stage || r.stage === latestActRow.stage)) {
+                            if (rNotes === String(targetAct.notes || '').trim() && (!r.stage || r.stage === targetAct.stage)) {
                                 removeIdx = i;
                                 break;
                             }
@@ -1953,13 +1994,27 @@ module.exports = {
                     }
                 }
 
-                return res.json({ success: true, message: 'Manual log entry deleted' });
+                return res.json({ success: true, message: 'Log entry deleted' });
             }
 
             // Fallback: legacy leads where logs exist only in leads.remarks JSONB
             const remarks = Array.isArray(lead.remarks) ? [...lead.remarks] : [];
             if (remarks.length === 0) {
                 return res.status(404).json({ error: 'Log entry not found' });
+            }
+
+            if (isAdmin) {
+                const removeIdx = remarks.findIndex((r, idx) => String(r.id ?? idx) === String(activityId));
+                if (removeIdx === -1) {
+                    return res.status(404).json({ error: 'Log entry not found' });
+                }
+                remarks.splice(removeIdx, 1);
+                const { error: updErr } = await supabase
+                    .from('leads')
+                    .update({ remarks, updated_at: new Date() })
+                    .eq('id', id);
+                if (updErr) throw updErr;
+                return res.json({ success: true, message: 'Log entry deleted' });
             }
 
             const lastIdx = remarks.length - 1;
@@ -1974,6 +2029,10 @@ module.exports = {
             }
             if (!isSameLogAuthor(lastRemark, req.user)) {
                 return res.status(403).json({ error: 'Only the person who entered this log can delete it.' });
+            }
+            const lastRemarkCreatedAt = lastRemark.created_at || (lastRemark.date ? `${lastRemark.date} ${lastRemark.time || ''}` : null);
+            if (!isWithinDeleteWindow(lastRemarkCreatedAt)) {
+                return res.status(403).json({ error: 'Manual log entries can only be deleted within 10 minutes of creation.' });
             }
 
             remarks.pop();

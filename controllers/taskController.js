@@ -165,7 +165,7 @@ exports.createTask = async (req, res) => {
   const userId = getUserId(req);
   if (!userId) return res.status(401).json({ error: 'Not signed in' });
 
-  const { title, description, category, priority, due_date, link, assignee_id } = req.body || {};
+  const { title, description, category, priority, due_date, link, assignee_id, source_type } = req.body || {};
   if (!title || !String(title).trim()) {
     return res.status(400).json({ error: 'Task title is required' });
   }
@@ -199,7 +199,7 @@ exports.createTask = async (req, res) => {
         ? String(priority).toLowerCase()
         : 'normal',
       due_date: due_date ? String(due_date).slice(0, 10) : null,
-      source_type: 'manual',
+      source_type: source_type === 'calendar' ? 'calendar' : 'manual',
       link: link || null,
       is_completed: false,
       completed_at: null,

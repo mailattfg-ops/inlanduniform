@@ -87,6 +87,7 @@ router.post('/:id/expenses', (req, res, next) => {
 
 router.post('/', checkPermission(['manage_schools']), organizationController.createOrganization);
 router.put('/:id', checkPermission(['manage_schools']), organizationController.updateOrganization);
+router.put('/:id/notes', organizationController.updateOrganizationNotes);
 router.delete('/:id', checkPermission(['manage_schools']), organizationController.deleteOrganization);
 router.post('/:id/reset-password', checkPermission(['manage_schools']), organizationController.resetPassword);
 

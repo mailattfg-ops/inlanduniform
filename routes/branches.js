@@ -11,6 +11,8 @@ router.put('/:id', authMiddleware, checkPermission(['manage_system']), branchCon
 // Branch User Accounts & Login Credentials
 router.get('/users/:branchId', authMiddleware, branchController.listBranchUsers);
 router.post('/users', authMiddleware, checkPermission(['manage_system']), branchController.createBranchUser);
+router.put('/users/:id/messaging-rules', authMiddleware, checkPermission(['manage_system', 'manage_employees']), branchController.updateBranchUserMessagingRules);
+router.put('/users/:id/reporting', authMiddleware, checkPermission(['manage_system', 'manage_employees']), branchController.updateBranchUserReporting);
 
 // Branch Employees / Staff Directory
 router.get('/employees/all', authMiddleware, branchController.listBranchEmployees);

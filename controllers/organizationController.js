@@ -1898,3 +1898,30 @@ exports.createOrganizationExpense = async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 };
+
+exports.updateOrganizationNotes = async (req, res) => {
+  const { id } = req.params;
+  const role = String(req.user?.role || '').toLowerCase();
+  if (
+    req.user?.memberId ||
+    req.user?.organizationId ||
+    ['entity', 'student', 'member', 'organisation', 'organization', 'school', 'customer'].includes(role)
+  ) {
+    return res.status(403).json({ error: 'Only internal staff can edit customer notes.' });
+  }
+
+  try {
+    const notesVal = req.body?.notes !== undefined && req.body?.notes !== null ? String(req.body.notes) : '';
+    const { data, error } = await supabase
+      .from('organizations')
+      .update({ notes: notesVal, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select('id, notes')
+      .single();
+
+    if (error) throw error;
+    res.json({ success: true, notes: data?.notes ?? notesVal });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};

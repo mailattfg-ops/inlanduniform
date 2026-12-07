@@ -1,5 +1,5 @@
 const supabase = require('../config/supabase');
-const { getInternalStaffDirectory } = require('../utils/staffDirectory');
+const { getAllowedMessageRecipients, getInternalStaffDirectory } = require('../utils/staffDirectory');
 
 const me = (req) => (req.user?.id != null ? String(req.user.id) : null);
 
@@ -54,13 +54,13 @@ exports.markRead = async (req, res) => {
   }
 };
 
-// GET /api/notifications/recipients -> internal staff list for direct messaging
+// GET /api/notifications/recipients -> internal staff list filtered by messaging rules
 exports.listRecipients = async (req, res) => {
   const userId = me(req);
   if (!userId) return res.status(401).json({ error: 'Not signed in' });
   try {
-    const recipients = await getInternalStaffDirectory(req.user);
-    res.json({ recipients });
+    const { recipients, messaging_scope } = await getAllowedMessageRecipients(req.user);
+    res.json({ recipients, messaging_scope });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -80,9 +80,14 @@ exports.sendMessage = async (req, res) => {
   }
 
   try {
-    const recipients = await getInternalStaffDirectory(req.user);
-    const target = recipients.find((r) => String(r.id) === String(recipient_id));
+    const { recipients: allowedRecipients } = await getAllowedMessageRecipients(req.user);
+    const target = allowedRecipients.find((r) => String(r.id) === String(recipient_id));
     if (!target) {
+      const allInternal = await getInternalStaffDirectory(req.user);
+      const existsInStaff = allInternal.some((r) => String(r.id) === String(recipient_id));
+      if (existsInStaff) {
+        return res.status(403).json({ error: 'You do not have permission to message this staff member.' });
+      }
       return res.status(404).json({ error: 'Recipient staff member not found' });
     }
 

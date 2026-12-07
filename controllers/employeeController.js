@@ -291,6 +291,11 @@ exports.createEmployee = async (req, res) => {
 
     if (branch_id) empInsertData.branch_id = Number(branch_id);
     if (employment_type) empInsertData.employment_type = employment_type;
+    if (req.body.reports_to_id) empInsertData.reports_to_id = String(req.body.reports_to_id);
+    if (req.body.messaging_scope) empInsertData.messaging_scope = req.body.messaging_scope;
+    if (Array.isArray(req.body.messaging_allowed_roles)) empInsertData.messaging_allowed_roles = req.body.messaging_allowed_roles;
+    if (Array.isArray(req.body.messaging_allowed_branches)) empInsertData.messaging_allowed_branches = req.body.messaging_allowed_branches;
+    if (Array.isArray(req.body.messaging_allowed_users)) empInsertData.messaging_allowed_users = req.body.messaging_allowed_users;
 
     let { data: empData, error: empError } = await supabase
       .from('employees')
@@ -298,10 +303,15 @@ exports.createEmployee = async (req, res) => {
       .select('*, branches:branches!branch_id(id, code, name, tier)')
       .single();
 
-    // Fallback if branch_id or employment_type column is missing
-    if (empError && (empError.message.includes('branch_id') || empError.message.includes('employment_type') || empError.message.includes('relationship'))) {
+    // Fallback if branch_id, employment_type, reports_to_id, or messaging_scope column is missing
+    if (empError && (empError.message.includes('branch_id') || empError.message.includes('employment_type') || empError.message.includes('reports_to_id') || empError.message.includes('messaging_') || empError.message.includes('relationship'))) {
       delete empInsertData.branch_id;
       delete empInsertData.employment_type;
+      delete empInsertData.reports_to_id;
+      delete empInsertData.messaging_scope;
+      delete empInsertData.messaging_allowed_roles;
+      delete empInsertData.messaging_allowed_branches;
+      delete empInsertData.messaging_allowed_users;
       const retry = await supabase.from('employees').insert([empInsertData]).select().single();
       empData = retry.data;
       empError = retry.error;
@@ -500,7 +510,12 @@ exports.updateEmployee = async (req, res) => {
     joining_date, 
     status,
     branch_id,
-    employment_type 
+    employment_type,
+    reports_to_id,
+    messaging_scope,
+    messaging_allowed_roles,
+    messaging_allowed_branches,
+    messaging_allowed_users
   } = req.body;
   
   try {
@@ -528,6 +543,11 @@ exports.updateEmployee = async (req, res) => {
 
     if (branch_id !== undefined) updatePayload.branch_id = branch_id ? Number(branch_id) : null;
     if (employment_type !== undefined) updatePayload.employment_type = employment_type;
+    if (reports_to_id !== undefined) updatePayload.reports_to_id = reports_to_id ? String(reports_to_id) : null;
+    if (messaging_scope !== undefined) updatePayload.messaging_scope = messaging_scope || 'all';
+    if (Array.isArray(messaging_allowed_roles)) updatePayload.messaging_allowed_roles = messaging_allowed_roles;
+    if (Array.isArray(messaging_allowed_branches)) updatePayload.messaging_allowed_branches = messaging_allowed_branches;
+    if (Array.isArray(messaging_allowed_users)) updatePayload.messaging_allowed_users = messaging_allowed_users;
 
     let { data: empData, error: empError } = await supabase
       .from('employees')
@@ -536,10 +556,15 @@ exports.updateEmployee = async (req, res) => {
       .select('*, branches:branches!branch_id(id, code, name, tier)')
       .single();
 
-    // Fallback if branch_id / employment_type is not migrated or relationship fails
-    if (empError && (empError.message.includes('branch_id') || empError.message.includes('employment_type') || empError.message.includes('relationship'))) {
+    // Fallback if branch_id / employment_type / reports_to_id / messaging_scope is not migrated or relationship fails
+    if (empError && (empError.message.includes('branch_id') || empError.message.includes('employment_type') || empError.message.includes('reports_to_id') || empError.message.includes('messaging_') || empError.message.includes('relationship'))) {
       delete updatePayload.branch_id;
       delete updatePayload.employment_type;
+      delete updatePayload.reports_to_id;
+      delete updatePayload.messaging_scope;
+      delete updatePayload.messaging_allowed_roles;
+      delete updatePayload.messaging_allowed_branches;
+      delete updatePayload.messaging_allowed_users;
       const retry = await supabase.from('employees').update(updatePayload).eq('id', id).select().single();
       empData = retry.data;
       empError = retry.error;
@@ -903,6 +928,48 @@ exports.getEmployeeHistory = async (req, res) => {
       employee: emp,
       history: historyRecords
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.updateMessagingRules = async (req, res) => {
+  const { id } = req.params;
+  const {
+    messaging_scope = 'all',
+    messaging_allowed_roles = [],
+    messaging_allowed_branches = [],
+    messaging_allowed_users = []
+  } = req.body || {};
+
+  const allowedScopes = new Set([
+    'all',
+    'own_branch',
+    'own_branch_and_admins',
+    'own_branch_and_seniors',
+    'seniors_and_admins',
+    'custom',
+    'none'
+  ]);
+  if (!allowedScopes.has(messaging_scope)) {
+    return res.status(400).json({ error: 'Invalid messaging scope' });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('employees')
+      .update({
+        messaging_scope,
+        messaging_allowed_roles: Array.isArray(messaging_allowed_roles) ? messaging_allowed_roles : [],
+        messaging_allowed_branches: Array.isArray(messaging_allowed_branches) ? messaging_allowed_branches : [],
+        messaging_allowed_users: Array.isArray(messaging_allowed_users) ? messaging_allowed_users : []
+      })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error) throw error;
+    res.json({ success: true, employee: data });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

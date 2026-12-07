@@ -274,6 +274,71 @@ exports.createBranchUser = async (req, res) => {
     }
 };
 
+exports.updateBranchUserMessagingRules = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const {
+            messaging_scope = 'all',
+            messaging_allowed_roles = [],
+            messaging_allowed_branches = [],
+            messaging_allowed_users = []
+        } = req.body || {};
+
+        const allowedScopes = new Set([
+            'all',
+            'own_branch',
+            'own_branch_and_admins',
+            'own_branch_and_seniors',
+            'seniors_and_admins',
+            'custom',
+            'none'
+        ]);
+        if (!allowedScopes.has(messaging_scope)) {
+            return res.status(400).json({ error: 'Invalid messaging scope' });
+        }
+
+        const { data, error } = await supabase
+            .from('branch_users')
+            .update({
+                messaging_scope,
+                messaging_allowed_roles: Array.isArray(messaging_allowed_roles) ? messaging_allowed_roles : [],
+                messaging_allowed_branches: Array.isArray(messaging_allowed_branches) ? messaging_allowed_branches : [],
+                messaging_allowed_users: Array.isArray(messaging_allowed_users) ? messaging_allowed_users : []
+            })
+            .eq('id', id)
+            .select()
+            .single();
+
+        if (error) throw error;
+        res.json({ success: true, branch_user: data });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+exports.updateBranchUserReporting = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { reports_to_id } = req.body || {};
+        const selfCanonical = `branch_user_${id}`;
+        if (reports_to_id && String(reports_to_id) === selfCanonical) {
+            return res.status(400).json({ error: 'A user cannot report to themselves.' });
+        }
+
+        const { data, error } = await supabase
+            .from('branch_users')
+            .update({ reports_to_id: reports_to_id ? String(reports_to_id) : null })
+            .eq('id', id)
+            .select()
+            .single();
+
+        if (error) throw error;
+        res.json({ success: true, branch_user: data });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
 // 5. Separate Branch Stock & Inventory
 exports.getBranchInventory = async (req, res) => {
     try {

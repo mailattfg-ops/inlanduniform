@@ -57,6 +57,7 @@ app.use("/api/dashboard", require("./routes/dashboard.js"));
 app.use("/api/size-charts", require("./routes/size-charts.js"));
 app.use("/api/audit", require("./routes/audit.js"));
 app.use("/api/quotations", require("./routes/quotation.js"));
+app.use("/api/set-fabric-drafts", require("./routes/setFabricDrafts.js"));
 app.use("/api/payments", require("./routes/payment.js"));
 app.use("/api/orders", require("./routes/order.js"));
 app.use("/api/sam-management", require("./routes/samManagement.js"));

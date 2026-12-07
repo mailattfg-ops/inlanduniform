@@ -17,6 +17,7 @@ router.get('/', (req, res, next) => {
 router.post('/register', checkPermission('manage_employees'), employeeController.createEmployee);
 router.get('/:id/organizations', checkPermission('view_employees'), employeeController.getMyOrganizations);
 router.put('/:id', checkPermission('manage_employees'), employeeController.updateEmployee);
+router.put('/:id/messaging-rules', checkPermission('manage_employees'), employeeController.updateMessagingRules);
 router.delete('/:id', checkPermission('manage_employees'), employeeController.deleteEmployee);
 router.post('/:id/reset-password', checkPermission('manage_employees'), employeeController.resetPassword);
 router.post('/:id/sync-username', checkPermission('manage_employees'), employeeController.syncUsername);

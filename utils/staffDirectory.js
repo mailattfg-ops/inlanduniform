@@ -58,7 +58,7 @@ async function fetchStaffRecords() {
       .order('id'),
     supabase
       .from('branch_users')
-      .select('id, name, email, role, branch_id, is_active, reports_to_id, messaging_scope, messaging_allowed_roles, messaging_allowed_branches, messaging_allowed_users')
+      .select('id, email, role, branch_id, is_active, reports_to_id, messaging_scope, messaging_allowed_roles, messaging_allowed_branches, messaging_allowed_users')
       .order('id'),
     supabase
       .from('branches')
@@ -85,7 +85,7 @@ async function fetchStaffRecords() {
   if (branchUsersRes.error && (String(branchUsersRes.error.message || '').includes('messaging_scope') || String(branchUsersRes.error.message || '').includes('reports_to_id'))) {
     branchUsersRes = await supabase
       .from('branch_users')
-      .select('id, name, email, role, branch_id, is_active')
+      .select('id, email, role, branch_id, is_active')
       .order('id');
   }
 

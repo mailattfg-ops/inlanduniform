@@ -1,0 +1,829 @@
+const supabase = require('../config/supabase');
+const { ensureStockRecord } = require('../services/inventoryService');
+const { isColumnError } = require('../utils/columnsExcept');
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+
+function getPackPrefix(packMode) {
+  switch (packMode) {
+    case 'packet':
+      return 'PKT';
+    case 'roll':
+      return 'ROLL';
+    case 'unit':
+      return 'UNIT';
+    case 'lump':
+    default:
+      return 'L';
+  }
+}
+
+function normalizeLumpDetails(item) {
+  const packMode = ['lump', 'packet', 'roll', 'unit'].includes(item.pack_mode)
+    ? item.pack_mode
+    : item.item_type === 'fabric'
+      ? 'lump'
+      : 'unit';
+  const uom = item.uom || (item.item_type === 'fabric' ? 'Meters' : 'Pcs');
+  const prefix = getPackPrefix(packMode);
+
+  let lumps = Array.isArray(item.lump_details) ? item.lump_details : [];
+  lumps = lumps
+    .map((l, idx) => ({
+      lump_no: String(l.lump_no || `${prefix}-${idx + 1}`).trim(),
+      qty: round3(parseFloat(l.qty || 0)),
+      uom: String(l.uom || uom).trim(),
+      label: l.label ? String(l.label).trim() : '',
+    }))
+    .filter((l) => l.qty > 0);
+
+  if (lumps.length === 0) {
+    const count = Math.max(1, parseInt(item.unit_count || 1, 10));
+    const perUnit = round3(parseFloat(item.default_unit_qty || 0));
+    const explicitTotal = round3(parseFloat(item.total_qty || 0));
+
+    if (perUnit > 0) {
+      for (let i = 0; i < count; i++) {
+        lumps.push({
+          lump_no: `${prefix}-${i + 1}`,
+          qty: perUnit,
+          uom,
+          label: '',
+        });
+      }
+    } else if (explicitTotal > 0) {
+      lumps.push({
+        lump_no: `${prefix}-1`,
+        qty: explicitTotal,
+        uom,
+        label: '',
+      });
+    }
+  }
+
+  return { packMode, uom, lumps };
+}
+
+function normalizeGrnItems(items, vendorInvoiceNo) {
+  const normalized = [];
+  let subtotalAmount = 0;
+  let totalTaxAmount = 0;
+
+  for (const raw of items || []) {
+    const itemType = ['fabric', 'trim', 'accessory'].includes(raw.item_type)
+      ? raw.item_type
+      : 'fabric';
+    const itemId = String(raw.item_id || '').trim();
+    const itemName = String(raw.item_name || '').trim();
+    if (!itemId || !itemName) continue;
+
+    const batchNo = String(raw.batch_no || vendorInvoiceNo || '').trim();
+    const { packMode, uom, lumps } = normalizeLumpDetails({ ...raw, item_type: itemType });
+    const totalQty = lumps.length > 0
+      ? round3(lumps.reduce((s, l) => s + l.qty, 0))
+      : round3(parseFloat(raw.total_qty || 0));
+
+    const unitCount = lumps.length > 0 ? lumps.length : Math.max(1, parseInt(raw.unit_count || 1, 10));
+    const defaultUnitQty = round3(parseFloat(raw.default_unit_qty || (unitCount > 0 ? totalQty / unitCount : 0)));
+    const unitPrice = Math.max(0, round2(parseFloat(raw.unit_price || 0) || 0));
+    const gstPercent = Math.max(0, round2(parseFloat(raw.gst_percent || 0) || 0));
+    const baseAmount = round2(totalQty * unitPrice);
+    const taxAmount =
+      raw.tax_amount !== undefined && raw.tax_amount !== '' && raw.tax_amount !== null
+        ? Math.max(0, round2(parseFloat(raw.tax_amount) || 0))
+        : round2((baseAmount * gstPercent) / 100);
+    const lineTotal = round2(baseAmount + taxAmount);
+
+    subtotalAmount = round2(subtotalAmount + baseAmount);
+    totalTaxAmount = round2(totalTaxAmount + taxAmount);
+
+    normalized.push({
+      item_type: itemType,
+      item_id: itemId,
+      item_code: raw.item_code ? String(raw.item_code).trim() : null,
+      item_name: itemName,
+      invoice_alias: raw.invoice_alias ? String(raw.invoice_alias).trim() : null,
+      batch_no: batchNo,
+      size: raw.size ? String(raw.size).trim() : null,
+      pack_mode: packMode,
+      uom,
+      unit_count: unitCount,
+      default_unit_qty: defaultUnitQty,
+      total_qty: totalQty,
+      unit_price: unitPrice,
+      hsn_code: raw.hsn_code ? String(raw.hsn_code).trim() : null,
+      gst_percent: gstPercent,
+      tax_amount: taxAmount,
+      line_total: lineTotal,
+      lump_details: lumps,
+    });
+  }
+
+  return { normalized, subtotalAmount, totalTaxAmount };
+}
+
+async function generateGrnNumber() {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const prefix = `GRN-${ymd}-`;
+  const { data } = await supabase
+    .from('grns')
+    .select('grn_number')
+    .ilike('grn_number', `${prefix}%`)
+    .order('id', { ascending: false })
+    .limit(1);
+
+  let nextSeq = 1;
+  if (data && data.length > 0) {
+    const last = String(data[0].grn_number || '');
+    const suffix = parseInt(last.replace(prefix, ''), 10);
+    if (!Number.isNaN(suffix)) nextSeq = suffix + 1;
+  }
+  return `${prefix}${String(nextSeq).padStart(4, '0')}`;
+}
+
+exports.list = async (req, res) => {
+  try {
+    const { status, branch_id, vendor_id, search } = req.query;
+    let query = supabase
+      .from('grns')
+      .select('*, branches(id, code, name, tier), grn_items(id, item_type, item_name, invoice_alias, batch_no, total_qty, uom, line_total)')
+      .order('created_at', { ascending: false });
+
+    if (status && status !== 'ALL') query = query.eq('status', status);
+    if (branch_id && branch_id !== 'ALL') query = query.eq('branch_id', Number(branch_id));
+    if (vendor_id && vendor_id !== 'ALL') query = query.eq('vendor_id', Number(vendor_id));
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    let rows = data || [];
+    if (search && String(search).trim()) {
+      const q = String(search).trim().toLowerCase();
+      rows = rows.filter((g) => {
+        const headerMatch =
+          (g.grn_number || '').toLowerCase().includes(q) ||
+          (g.vendor_name || '').toLowerCase().includes(q) ||
+          (g.vendor_invoice_no || '').toLowerCase().includes(q);
+        const itemMatch = (g.grn_items || []).some(
+          (it) =>
+            (it.item_name || '').toLowerCase().includes(q) ||
+            (it.invoice_alias || '').toLowerCase().includes(q) ||
+            (it.batch_no || '').toLowerCase().includes(q)
+        );
+        return headerMatch || itemMatch;
+      });
+    }
+
+    res.json(rows);
+  } catch (err) {
+    console.error('[GRN] list error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getDetails = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: grn, error } = await supabase
+      .from('grns')
+      .select('*, branches(id, code, name, tier), vendors(id, code, name, phone, email), purchase_orders(id, po_number)')
+      .eq('id', id)
+      .single();
+
+    if (error || !grn) return res.status(404).json({ error: 'GRN not found' });
+
+    const { data: items, error: itemsErr } = await supabase
+      .from('grn_items')
+      .select('*')
+      .eq('grn_id', id)
+      .order('id', { ascending: true });
+
+    if (itemsErr) throw itemsErr;
+    res.json({ ...grn, items: items || [] });
+  } catch (err) {
+    console.error('[GRN] getDetails error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+function validateNonNegativeFinancials(body) {
+  const freight = parseFloat(body?.freight_charges || 0);
+  const other = parseFloat(body?.other_charges || 0);
+  if (freight < 0 || other < 0) {
+    return 'Freight and other charges cannot be negative.';
+  }
+  if (
+    body?.vendor_bill_amount !== undefined &&
+    body?.vendor_bill_amount !== '' &&
+    body?.vendor_bill_amount !== null &&
+    parseFloat(body.vendor_bill_amount) < 0
+  ) {
+    return 'Vendor bill amount cannot be negative.';
+  }
+  for (const it of body?.items || []) {
+    if (parseFloat(it?.unit_price || 0) < 0) return 'Unit price cannot be negative.';
+    if (parseFloat(it?.gst_percent || 0) < 0) return 'GST % cannot be negative.';
+    if (parseFloat(it?.tax_amount || 0) < 0) return 'Tax amount cannot be negative.';
+  }
+  return null;
+}
+
+exports.create = async (req, res) => {
+  try {
+    const {
+      branch_id,
+      vendor_id,
+      vendor_name,
+      vendor_invoice_no,
+      vendor_invoice_date,
+      received_date,
+      purchase_order_id,
+      purchase_notes,
+      submit_to_accounts,
+      items,
+    } = req.body;
+
+    if (!branch_id || !vendor_name || !vendor_invoice_no) {
+      return res.status(400).json({
+        error: 'Receiving Branch, Vendor Name, and Vendor Invoice No (Batch No) are required.',
+      });
+    }
+
+    const finErr = validateNonNegativeFinancials(req.body);
+    if (finErr) return res.status(400).json({ error: finErr });
+
+    const { normalized, subtotalAmount, totalTaxAmount } = normalizeGrnItems(items, vendor_invoice_no);
+    if (normalized.length === 0) {
+      return res.status(400).json({ error: 'At least one valid GRN line item is required.' });
+    }
+
+    const grnNumber = await generateGrnNumber();
+    const initialStatus = submit_to_accounts ? 'Pending Accounts Approval' : 'Draft';
+    const createdBy = req.user?.id ? String(req.user.id) : null;
+    const createdByName = req.user?.fullName || req.user?.name || req.user?.email || 'Purchase Team';
+
+    const { data: grn, error: grnErr } = await supabase
+      .from('grns')
+      .insert([
+        {
+          grn_number: grnNumber,
+          branch_id: Number(branch_id),
+          vendor_id: vendor_id ? Number(vendor_id) : null,
+          vendor_name: String(vendor_name).trim(),
+          vendor_invoice_no: String(vendor_invoice_no).trim(),
+          vendor_invoice_date: vendor_invoice_date || null,
+          received_date: received_date || new Date().toISOString().slice(0, 10),
+          purchase_order_id: purchase_order_id ? Number(purchase_order_id) : null,
+          status: initialStatus,
+          stock_posted: false,
+          subtotal_amount: subtotalAmount,
+          tax_amount: totalTaxAmount,
+          vendor_bill_amount: 0,
+          purchase_notes: purchase_notes || null,
+          created_by: createdBy,
+          created_by_name: createdByName,
+          submitted_at: submit_to_accounts ? new Date().toISOString() : null,
+        },
+      ])
+      .select()
+      .single();
+
+    if (grnErr) throw grnErr;
+
+    const itemRows = normalized.map((it) => ({ ...it, grn_id: grn.id }));
+    const { data: insertedItems, error: itemsErr } = await supabase
+      .from('grn_items')
+      .insert(itemRows)
+      .select();
+
+    if (itemsErr) {
+      await supabase.from('grns').delete().eq('id', grn.id);
+      throw itemsErr;
+    }
+
+    res.status(201).json({ ...grn, items: insertedItems || [] });
+  } catch (err) {
+    console.error('[GRN] create error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.update = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: existing, error: fetchErr } = await supabase
+      .from('grns')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (fetchErr || !existing) return res.status(404).json({ error: 'GRN not found' });
+    if (existing.status === 'Approved' || existing.stock_posted) {
+      return res.status(400).json({ error: 'Approved GRNs are locked and cannot be edited.' });
+    }
+
+    const finErr = validateNonNegativeFinancials(req.body);
+    if (finErr) return res.status(400).json({ error: finErr });
+
+    const {
+      branch_id,
+      vendor_id,
+      vendor_name,
+      vendor_invoice_no,
+      vendor_invoice_date,
+      received_date,
+      purchase_order_id,
+      purchase_notes,
+      accounts_remarks,
+      freight_charges,
+      other_charges,
+      vendor_bill_amount,
+      items,
+    } = req.body;
+
+    const effectiveInvoiceNo = vendor_invoice_no !== undefined
+      ? String(vendor_invoice_no).trim()
+      : existing.vendor_invoice_no;
+
+    const updatePayload = {
+      updated_at: new Date().toISOString(),
+    };
+    if (branch_id !== undefined) updatePayload.branch_id = Number(branch_id);
+    if (vendor_id !== undefined) updatePayload.vendor_id = vendor_id ? Number(vendor_id) : null;
+    if (vendor_name !== undefined) updatePayload.vendor_name = String(vendor_name).trim();
+    if (vendor_invoice_no !== undefined) updatePayload.vendor_invoice_no = effectiveInvoiceNo;
+    if (vendor_invoice_date !== undefined) updatePayload.vendor_invoice_date = vendor_invoice_date || null;
+    if (received_date !== undefined) updatePayload.received_date = received_date || null;
+    if (purchase_order_id !== undefined) updatePayload.purchase_order_id = purchase_order_id ? Number(purchase_order_id) : null;
+    if (purchase_notes !== undefined) updatePayload.purchase_notes = purchase_notes || null;
+    if (accounts_remarks !== undefined) updatePayload.accounts_remarks = accounts_remarks || null;
+
+    const freight = freight_charges !== undefined ? round2(parseFloat(freight_charges || 0)) : round2(existing.freight_charges);
+    const other = other_charges !== undefined ? round2(parseFloat(other_charges || 0)) : round2(existing.other_charges);
+    updatePayload.freight_charges = freight;
+    updatePayload.other_charges = other;
+
+    let updatedItems = null;
+    if (Array.isArray(items)) {
+      const { normalized, subtotalAmount, totalTaxAmount } = normalizeGrnItems(items, effectiveInvoiceNo);
+      if (normalized.length === 0) {
+        return res.status(400).json({ error: 'At least one valid GRN line item is required.' });
+      }
+      updatePayload.subtotal_amount = subtotalAmount;
+      updatePayload.tax_amount = totalTaxAmount;
+      updatePayload.vendor_bill_amount =
+        vendor_bill_amount !== undefined && vendor_bill_amount !== ''
+          ? round2(parseFloat(vendor_bill_amount))
+          : round2(subtotalAmount + totalTaxAmount + freight + other);
+
+      await supabase.from('grn_items').delete().eq('grn_id', id);
+      const { data: insItems, error: insErr } = await supabase
+        .from('grn_items')
+        .insert(normalized.map((it) => ({ ...it, grn_id: Number(id) })))
+        .select();
+      if (insErr) throw insErr;
+      updatedItems = insItems;
+    } else if (vendor_bill_amount !== undefined && vendor_bill_amount !== '') {
+      updatePayload.vendor_bill_amount = round2(parseFloat(vendor_bill_amount));
+    }
+
+    const { data: updatedGrn, error: upErr } = await supabase
+      .from('grns')
+      .update(updatePayload)
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (upErr) throw upErr;
+
+    if (!updatedItems) {
+      const { data: curItems } = await supabase.from('grn_items').select('*').eq('grn_id', id).order('id', { ascending: true });
+      updatedItems = curItems || [];
+    }
+
+    res.json({ ...updatedGrn, items: updatedItems });
+  } catch (err) {
+    console.error('[GRN] update error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.submit = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: existing, error: fetchErr } = await supabase.from('grns').select('*').eq('id', id).single();
+    if (fetchErr || !existing) return res.status(404).json({ error: 'GRN not found' });
+    if (existing.status === 'Approved' || existing.stock_posted) {
+      return res.status(400).json({ error: 'GRN is already approved.' });
+    }
+
+    const { data, error } = await supabase
+      .from('grns')
+      .update({
+        status: 'Pending Accounts Approval',
+        accounts_remarks: null,
+        submitted_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error) throw error;
+    res.json(data);
+  } catch (err) {
+    console.error('[GRN] submit error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.reject = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { accounts_remarks } = req.body;
+    const { data: existing, error: fetchErr } = await supabase.from('grns').select('*').eq('id', id).single();
+    if (fetchErr || !existing) return res.status(404).json({ error: 'GRN not found' });
+    if (existing.status === 'Approved' || existing.stock_posted) {
+      return res.status(400).json({ error: 'Approved GRN cannot be rejected.' });
+    }
+
+    const { data, error } = await supabase
+      .from('grns')
+      .update({
+        status: 'Rejected',
+        accounts_remarks: accounts_remarks ? String(accounts_remarks).trim() : 'Returned by Accounts for correction.',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error) throw error;
+    res.json(data);
+  } catch (err) {
+    console.error('[GRN] reject error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.approve = async (req, res) => {
+  let claimed = false;
+  let stockCredited = false;
+  const releaseClaim = () =>
+    supabase.from('grns').update({ stock_posted: false }).eq('id', req.params.id).neq('status', 'Approved');
+  try {
+    const { id } = req.params;
+    const { data: existing, error: fetchErr } = await supabase
+      .from('grns')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (fetchErr || !existing) return res.status(404).json({ error: 'GRN not found' });
+    if (existing.status === 'Approved' || existing.stock_posted) {
+      return res.status(400).json({ error: 'GRN has already been approved and posted to stock.' });
+    }
+
+    const finErr = validateNonNegativeFinancials(req.body);
+    if (finErr) return res.status(400).json({ error: finErr });
+
+    // Atomically claim the GRN: only one request can flip stock_posted false -> true,
+    // so two simultaneous Approve clicks can never post stock twice.
+    const { data: claimRows, error: claimErr } = await supabase
+      .from('grns')
+      .update({ stock_posted: true, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .eq('stock_posted', false)
+      .neq('status', 'Approved')
+      .select('id');
+    if (claimErr) throw claimErr;
+    if (!claimRows || claimRows.length === 0) {
+      return res.status(400).json({ error: 'GRN has already been approved and posted to stock.' });
+    }
+    claimed = true;
+
+    const {
+      vendor_invoice_no,
+      vendor_invoice_date,
+      freight_charges,
+      other_charges,
+      vendor_bill_amount,
+      accounts_remarks,
+      items: bodyItems,
+    } = req.body || {};
+
+    const effectiveInvoiceNo =
+      vendor_invoice_no !== undefined && String(vendor_invoice_no).trim()
+        ? String(vendor_invoice_no).trim()
+        : existing.vendor_invoice_no;
+
+    const freight = freight_charges !== undefined ? round2(parseFloat(freight_charges || 0)) : round2(existing.freight_charges);
+    const other = other_charges !== undefined ? round2(parseFloat(other_charges || 0)) : round2(existing.other_charges);
+
+    let itemsToPost = [];
+    let subtotalAmount = round2(existing.subtotal_amount);
+    let totalTaxAmount = round2(existing.tax_amount);
+
+    if (Array.isArray(bodyItems) && bodyItems.length > 0) {
+      const norm = normalizeGrnItems(bodyItems, effectiveInvoiceNo);
+      if (norm.normalized.length === 0) {
+        await releaseClaim();
+        return res.status(400).json({ error: 'At least one valid GRN item is required for approval.' });
+      }
+      subtotalAmount = norm.subtotalAmount;
+      totalTaxAmount = norm.totalTaxAmount;
+
+      await supabase.from('grn_items').delete().eq('grn_id', id);
+      const { data: insItems, error: insErr } = await supabase
+        .from('grn_items')
+        .insert(norm.normalized.map((it) => ({ ...it, grn_id: Number(id) })))
+        .select();
+      if (insErr) throw insErr;
+      itemsToPost = insItems || [];
+    } else {
+      const { data: curItems, error: curErr } = await supabase
+        .from('grn_items')
+        .select('*')
+        .eq('grn_id', id)
+        .order('id', { ascending: true });
+      if (curErr) throw curErr;
+      itemsToPost = curItems || [];
+    }
+
+    if (itemsToPost.length === 0) {
+      await releaseClaim();
+      return res.status(400).json({ error: 'Cannot approve an empty GRN.' });
+    }
+
+    if (vendor_bill_amount === undefined || vendor_bill_amount === '' || vendor_bill_amount === null) {
+      if (!(Number(existing.vendor_bill_amount) > 0)) {
+        return res.status(400).json({ error: 'Actual vendor bill amount is required for approval.' });
+      }
+    }
+
+    const finalBillAmount =
+      vendor_bill_amount !== undefined && vendor_bill_amount !== '' && vendor_bill_amount !== null
+        ? round2(parseFloat(vendor_bill_amount))
+        : round2(existing.vendor_bill_amount);
+
+    if (!(finalBillAmount > 0)) {
+      return res.status(400).json({ error: 'Actual vendor bill amount must be greater than 0.' });
+    }
+
+    // 1. Build lump / packet / roll wise batch rows
+    const batchRows = [];
+    for (const item of itemsToPost) {
+      const lumps = Array.isArray(item.lump_details) && item.lump_details.length > 0
+        ? item.lump_details
+        : [{ lump_no: `${getPackPrefix(item.pack_mode)}-1`, qty: round3(item.total_qty), uom: item.uom }];
+
+      for (let idx = 0; idx < lumps.length; idx++) {
+        const l = lumps[idx];
+        const qty = round3(parseFloat(l.qty || 0));
+        if (qty <= 0) continue;
+        const lumpNo = String(l.lump_no || `${getPackPrefix(item.pack_mode)}-${idx + 1}`).trim();
+        batchRows.push({
+          branch_id: existing.branch_id,
+          grn_id: existing.id,
+          grn_item_id: item.id,
+          item_type: item.item_type,
+          item_id: String(item.item_id),
+          item_code: item.item_code || null,
+          item_name: item.item_name,
+          invoice_alias: item.invoice_alias || null,
+          batch_no: item.batch_no || effectiveInvoiceNo,
+          lump_no: lumpNo,
+          unit_batch_code: `${item.batch_no || effectiveInvoiceNo}-${lumpNo}-${item.id}-${idx + 1}`,
+          pack_mode: item.pack_mode || 'lump',
+          uom: l.uom || item.uom || 'Meters',
+          initial_qty: qty,
+          remaining_qty: qty,
+          unit_price: round2(item.unit_price),
+          status: 'Available',
+          received_date: existing.received_date || new Date().toISOString().slice(0, 10),
+        });
+      }
+    }
+
+    // 2. Insert batches BEFORE touching any quantity, so a failure here leaves stock untouched
+    if (batchRows.length > 0) {
+      const { error: batchErr } = await supabase.from('branch_stock_batches').insert(batchRows);
+      if (batchErr) throw batchErr;
+    }
+
+    // 3. Credit branch summary (branch_inventory) + global catalog stock. From here on the
+    //    GRN stays claimed (stock_posted = true) even on error, so a retry can never double-credit.
+    stockCredited = true;
+    const must = (r, what) => {
+      if (r && r.error) throw new Error(`${what}: ${r.error.message}`);
+      return r ? r.data : null;
+    };
+    for (const item of itemsToPost) {
+      const addQty = round3(parseFloat(item.total_qty || 0));
+      if (addQty <= 0) continue;
+
+      const effSize = item.item_type === 'accessory' ? (item.size || 'Standard') : null;
+      const findBranchInv = (withSize) => {
+        let q = supabase
+          .from('branch_inventory')
+          .select('*')
+          .eq('branch_id', existing.branch_id)
+          .eq('item_type', item.item_type)
+          .eq('item_id', String(item.item_id));
+        if (withSize && effSize) q = q.eq('size', effSize);
+        return q.limit(1).maybeSingle();
+      };
+      let found = await findBranchInv(true);
+      if (found.error && isColumnError(found.error)) found = await findBranchInv(false); // size column not migrated yet
+      let existingBranchInv = must(found, 'branch_inventory lookup');
+      if (!existingBranchInv && !effSize) {
+        existingBranchInv = must(
+          await supabase
+            .from('branch_inventory')
+            .select('*')
+            .eq('branch_id', existing.branch_id)
+            .eq('item_type', item.item_type)
+            .eq('item_name', item.item_name)
+            .limit(1)
+            .maybeSingle(),
+          'branch_inventory lookup'
+        );
+      }
+
+      // Write with size; if the size column is missing in this database, retry without it.
+      const writeBranchInv = async (payload) => {
+        const run = (p) =>
+          existingBranchInv
+            ? supabase.from('branch_inventory').update(p).eq('id', existingBranchInv.id)
+            : supabase.from('branch_inventory').insert([p]);
+        let r = await run(payload);
+        if (r.error && isColumnError(r.error) && 'size' in payload) {
+          const { size, ...noSize } = payload;
+          r = await run(noSize);
+        }
+        must(r, 'branch_inventory write');
+      };
+
+      if (existingBranchInv) {
+        await writeBranchInv({
+          item_id: String(item.item_id),
+          item_code: item.batch_no || existingBranchInv.item_code,
+          size: effSize || existingBranchInv.size || null,
+          quantity: round3(parseFloat(existingBranchInv.quantity || 0) + addQty),
+          unit: item.uom || existingBranchInv.unit || 'units',
+          updated_at: new Date().toISOString(),
+        });
+      } else {
+        await writeBranchInv({
+          branch_id: existing.branch_id,
+          item_type: item.item_type,
+          item_id: String(item.item_id),
+          item_name: item.item_name,
+          item_code: item.batch_no || item.item_code || '',
+          size: effSize,
+          quantity: addQty,
+          unit: item.uom || 'units',
+          updated_at: new Date().toISOString(),
+        });
+      }
+
+      // Global catalog stock
+      if (item.item_type === 'fabric' || item.item_type === 'trim') {
+        const table = item.item_type === 'fabric' ? 'fabrics' : 'trims';
+        const row = must(
+          await supabase.from(table).select('id, quantity').eq('id', item.item_id).maybeSingle(),
+          `${table} lookup`
+        );
+        if (row) {
+          must(
+            await supabase
+              .from(table)
+              .update({ quantity: round3(parseFloat(row.quantity || 0) + addQty), updated_at: new Date().toISOString() })
+              .eq('id', row.id),
+            `${table} stock update`
+          );
+        }
+      } else if (item.item_type === 'accessory') {
+        const stockRec = await ensureStockRecord(Number(item.item_id), item.size || 'Standard');
+        if (stockRec) {
+          must(
+            await supabase
+              .from('product_stocks')
+              .update({ quantity: round3(parseFloat(stockRec.quantity || 0) + addQty), updated_at: new Date().toISOString() })
+              .eq('id', stockRec.id),
+            'product_stocks update'
+          );
+        }
+      }
+    }
+
+    const approvedBy = req.user?.id ? String(req.user.id) : null;
+    const approvedByName = req.user?.fullName || req.user?.name || req.user?.email || 'Accounts Team';
+
+    const { data: approvedGrn, error: appErr } = await supabase
+      .from('grns')
+      .update({
+        vendor_invoice_no: effectiveInvoiceNo,
+        vendor_invoice_date: vendor_invoice_date !== undefined ? vendor_invoice_date || null : existing.vendor_invoice_date,
+        freight_charges: freight,
+        other_charges: other,
+        subtotal_amount: subtotalAmount,
+        tax_amount: totalTaxAmount,
+        vendor_bill_amount: finalBillAmount,
+        accounts_remarks: accounts_remarks !== undefined ? accounts_remarks || null : existing.accounts_remarks,
+        status: 'Approved',
+        stock_posted: true,
+        approved_by: approvedBy,
+        approved_by_name: approvedByName,
+        approved_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (appErr) throw appErr;
+
+    // Best-effort audit log
+    try {
+      await supabase.from('record_activity_logs').insert([
+        {
+          entity_type: 'GRN',
+          entity_id: existing.id,
+          action: 'GRN_APPROVED_STOCK_POSTED',
+          performed_by: req.user?.id && /^\d+$/.test(String(req.user.id)) ? parseInt(req.user.id, 10) : null,
+          details: {
+            grn_number: existing.grn_number,
+            branch_id: existing.branch_id,
+            vendor_name: existing.vendor_name,
+            vendor_invoice_no: effectiveInvoiceNo,
+            batches_created: batchRows.length,
+            vendor_bill_amount: finalBillAmount,
+            approved_by_name: approvedByName,
+          },
+        },
+      ]);
+    } catch (logErr) {
+      console.warn('[GRN] Audit log failed:', logErr.message);
+    }
+
+    res.json({ ...approvedGrn, items: itemsToPost, batches_created: batchRows.length });
+  } catch (err) {
+    // Nothing was credited yet -> release the claim so Accounts can retry after fixing the cause.
+    if (claimed && !stockCredited) {
+      try { await releaseClaim(); } catch (_) { /* ignore */ }
+    }
+    console.error('[GRN] approve error:', err.message);
+    if (stockCredited) {
+      return res.status(500).json({
+        error: 'Stock posting was interrupted part-way: ' + err.message + '. The GRN is locked to prevent double-posting; please check branch and global stock before retrying.',
+      });
+    }
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.listBranchBatches = async (req, res) => {
+  try {
+    const { branch_id, item_type, item_id, batch_no, status, search } = req.query;
+    let query = supabase
+      .from('branch_stock_batches')
+      .select('*, branches(id, code, name, tier), grns(grn_number, vendor_name, vendor_invoice_no, approved_at)')
+      .order('created_at', { ascending: false });
+
+    if (branch_id && branch_id !== 'all' && branch_id !== 'ALL') {
+      query = query.eq('branch_id', Number(branch_id));
+    }
+    if (item_type && item_type !== 'all' && item_type !== 'ALL') {
+      query = query.eq('item_type', item_type);
+    }
+    if (item_id) query = query.eq('item_id', String(item_id));
+    if (batch_no) query = query.ilike('batch_no', `%${batch_no}%`);
+    if (status && status !== 'ALL') query = query.eq('status', status);
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    let rows = data || [];
+    if (search && String(search).trim()) {
+      const q = String(search).trim().toLowerCase();
+      rows = rows.filter(
+        (b) =>
+          (b.item_name || '').toLowerCase().includes(q) ||
+          (b.invoice_alias || '').toLowerCase().includes(q) ||
+          (b.batch_no || '').toLowerCase().includes(q) ||
+          (b.lump_no || '').toLowerCase().includes(q) ||
+          (b.item_code || '').toLowerCase().includes(q) ||
+          (b.grns?.grn_number || '').toLowerCase().includes(q) ||
+          (b.grns?.vendor_name || '').toLowerCase().includes(q)
+      );
+    }
+
+    res.json(rows);
+  } catch (err) {
+    console.error('[GRN] listBranchBatches error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};

@@ -1317,27 +1317,112 @@ exports.trims = {
 };
 
 // Stocks Controller
+// Helper to upsert branch_inventory per (branch_id, item_type, item_id, size)
+async function upsertBranchInventoryRow({
+  branchId,
+  itemType,
+  itemId,
+  itemName,
+  itemCode,
+  size,
+  unit,
+  quantityDelta,
+  lowStockThreshold,
+}) {
+  if (!branchId || !itemType || !itemId) return null;
+  let query = supabase
+    .from("branch_inventory")
+    .select("*")
+    .eq("branch_id", Number(branchId))
+    .eq("item_type", itemType)
+    .eq("item_id", String(itemId));
+
+  if (size) {
+    query = query.eq("size", String(size));
+  }
+
+  let { data: existing } = await query.maybeSingle();
+  if (!existing && itemName && !size) {
+    const fallback = await supabase
+      .from("branch_inventory")
+      .select("*")
+      .eq("branch_id", Number(branchId))
+      .eq("item_type", itemType)
+      .eq("item_name", itemName)
+      .maybeSingle();
+    existing = fallback.data || null;
+  }
+
+  const delta = parseFloat(quantityDelta || 0) || 0;
+  if (existing) {
+    const payload = {
+      item_id: String(itemId),
+      updated_at: new Date().toISOString(),
+    };
+    if (quantityDelta !== undefined) {
+      payload.quantity = Math.max(0, parseFloat(existing.quantity || 0) + delta);
+    }
+    if (lowStockThreshold !== undefined) {
+      payload.low_stock_threshold = Math.max(0, parseFloat(lowStockThreshold || 0));
+    }
+    if (size) payload.size = String(size);
+    const { data } = await supabase
+      .from("branch_inventory")
+      .update(payload)
+      .eq("id", existing.id)
+      .select()
+      .single();
+    return data;
+  }
+
+  const { data } = await supabase
+    .from("branch_inventory")
+    .insert([
+      {
+        branch_id: Number(branchId),
+        item_type: itemType,
+        item_id: String(itemId),
+        item_name: itemName || "Item",
+        item_code: itemCode || "",
+        size: size || null,
+        quantity: Math.max(0, delta),
+        unit: unit || "units",
+        low_stock_threshold:
+          lowStockThreshold !== undefined ? Math.max(0, parseFloat(lowStockThreshold || 0)) : 10,
+        updated_at: new Date().toISOString(),
+      },
+    ])
+    .select()
+    .single();
+  return data;
+}
+
 exports.stocks = {
   list: async (req, res) => {
     try {
-      // Parallelize queries across product, stock, fabric, and trims
-      const [productsRes, stockRes, fabricsRes, trimsRes] = await Promise.all([
-        supabase
-          .from("products")
-          .select("*, product_types(id, name)")
-          .order("created_at", { ascending: false }),
-        supabase
-          .from("product_stocks")
-          .select("*"),
-        supabase
-          .from("fabrics")
-          .select("*")
-          .order("code", { ascending: true }),
-        supabase
-          .from("trims")
-          .select("*, category:trim_categories(id, name, code_prefix, default_uom)")
-          .order("code", { ascending: true }),
-      ]);
+      const requestedBranch = req.query.branch_id;
+      const effectiveBranchId =
+        requestedBranch && requestedBranch !== "all" && requestedBranch !== "ALL"
+          ? Number(requestedBranch)
+          : null;
+
+      // Parallelize queries across product, stock, fabric, trims, branches, and branch stock
+      const [productsRes, stockRes, fabricsRes, trimsRes, branchesRes, branchInvRes, branchBatchesRes] =
+        await Promise.all([
+          supabase
+            .from("products")
+            .select("*, product_types(id, name)")
+            .order("created_at", { ascending: false }),
+          supabase.from("product_stocks").select("*"),
+          supabase.from("fabrics").select("*").order("code", { ascending: true }),
+          supabase
+            .from("trims")
+            .select("*, category:trim_categories(id, name, code_prefix, default_uom)")
+            .order("code", { ascending: true }),
+          supabase.from("branches").select("id, code, name, tier, is_active").eq("is_active", true).order("id", { ascending: true }),
+          supabase.from("branch_inventory").select("*"),
+          supabase.from("branch_stock_batches").select("id, branch_id, item_type, item_id, batch_no, lump_no, pack_mode, uom, remaining_qty, initial_qty, status").neq("status", "Depleted"),
+        ]);
 
       if (productsRes.error) throw productsRes.error;
       if (stockRes.error) throw stockRes.error;
@@ -1347,41 +1432,140 @@ exports.stocks = {
       const stockRecords = stockRes.data || [];
       const fabrics = fabricsRes.data || [];
       const trims = trimsRes.data || [];
+      const branches = branchesRes?.data || [];
+      const branchInvRows = branchInvRes?.error ? [] : (branchInvRes?.data || []);
+      const branchBatchRows = branchBatchesRes?.error ? [] : (branchBatchesRes?.data || []);
 
-      // Map products with their stock entries, plus the same derived fields /products returns
-      // (brand, specification, colour, shade, size, size unit parsed from materials/remarks).
-      // `materials` stays raw: stock pages read its [ProductType:] tags.
+      const branchMap = new Map(branches.map((b) => [Number(b.id), b]));
+
+      const buildBreakdown = (itemType, itemId, itemName) => {
+        const matched = branchInvRows.filter(
+          (bi) =>
+            bi.item_type === itemType &&
+            (String(bi.item_id || "") === String(itemId) ||
+              (!bi.item_id && itemName && String(bi.item_name || "").toLowerCase() === String(itemName).toLowerCase()))
+        );
+        const byBranch = new Map();
+        for (const row of matched) {
+          const bId = Number(row.branch_id);
+          const cur = byBranch.get(bId) || {
+            branch_id: bId,
+            branch_name: branchMap.get(bId)?.name || `Branch #${bId}`,
+            branch_code: branchMap.get(bId)?.code || "",
+            quantity: 0,
+          };
+          cur.quantity += parseFloat(row.quantity || 0);
+          byBranch.set(bId, cur);
+        }
+        return Array.from(byBranch.values());
+      };
+
       const { parseProductMetadata } = require("./productController");
       const enrichedProducts = products.map((p) => {
-        const matchedStocks = stockRecords.filter(
+        const matchedGlobalStocks = stockRecords.filter(
           (s) => String(s.product_id) === String(p.id),
         );
         const meta = parseProductMetadata(p) || {};
+        const isAcc =
+          String(p.product_type || "").toLowerCase() === "accessory" ||
+          String(p.category || "").toLowerCase() === "accessories";
+        const itemTypeKey = isAcc ? "accessory" : "product";
+        const productBranchRows = branchInvRows.filter(
+          (bi) =>
+            (bi.item_type === "product" || bi.item_type === "accessory") &&
+            String(bi.item_id || "") === String(p.id)
+        );
+        const branchBreakdown = buildBreakdown(itemTypeKey, p.id, p.name);
+
+        let finalStocks = matchedGlobalStocks || [];
+        if (effectiveBranchId) {
+          const branchSpecific = productBranchRows.filter(
+            (bi) => Number(bi.branch_id) === effectiveBranchId
+          );
+          finalStocks = branchSpecific.map((bi) => ({
+            id: bi.id,
+            product_id: p.id,
+            size: bi.size || p.base_size || "Standard",
+            quantity: parseFloat(bi.quantity || 0),
+            reserved_quantity: parseFloat(bi.reserved_quantity || 0),
+            low_stock_threshold: parseFloat(bi.low_stock_threshold || 5),
+            created_at: bi.created_at,
+            updated_at: bi.updated_at,
+          }));
+        }
+
         return {
           ...p,
           ...meta,
           materials: p.materials,
-          stocks: matchedStocks || [],
+          stocks: finalStocks,
+          global_stocks: matchedGlobalStocks || [],
+          branch_breakdown: branchBreakdown,
+        };
+      });
+
+      const enrichedFabrics = fabrics.map((f) => {
+        const breakdown = buildBreakdown("fabric", f.id, f.name);
+        const batches = branchBatchRows.filter(
+          (b) =>
+            b.item_type === "fabric" &&
+            String(b.item_id) === String(f.id) &&
+            (!effectiveBranchId || Number(b.branch_id) === effectiveBranchId)
+        );
+        const branchQty = effectiveBranchId
+          ? breakdown.find((x) => x.branch_id === effectiveBranchId)?.quantity ?? 0
+          : parseFloat(f.quantity || 0);
+        return {
+          ...f,
+          global_quantity: parseFloat(f.quantity || 0),
+          quantity: effectiveBranchId ? branchQty : parseFloat(f.quantity || 0),
+          branch_lump_count: batches.length,
+          branch_batches: batches,
+          branch_breakdown: breakdown,
+        };
+      });
+
+      const enrichedTrims = trims.map((t) => {
+        const breakdown = buildBreakdown("trim", t.id, t.name);
+        const batches = branchBatchRows.filter(
+          (b) =>
+            b.item_type === "trim" &&
+            String(b.item_id) === String(t.id) &&
+            (!effectiveBranchId || Number(b.branch_id) === effectiveBranchId)
+        );
+        const branchQty = effectiveBranchId
+          ? breakdown.find((x) => x.branch_id === effectiveBranchId)?.quantity ?? 0
+          : parseFloat(t.quantity || 0);
+        return {
+          ...t,
+          global_quantity: parseFloat(t.quantity || 0),
+          quantity: effectiveBranchId ? branchQty : parseFloat(t.quantity || 0),
+          branch_batch_count: batches.length,
+          branch_batches: batches,
+          branch_breakdown: breakdown,
         };
       });
 
       // Filter or populate legacy threads and buttons from trims for backwards compatibility
-      const threads = trims.filter((t) => {
+      const threads = enrichedTrims.filter((t) => {
         const catName = (t.category?.name || "").toLowerCase();
         return catName === "thread" || (t.code || "").toUpperCase().startsWith("THR-");
       });
 
-      const buttons = trims.filter((t) => {
+      const buttons = enrichedTrims.filter((t) => {
         const catName = (t.category?.name || "").toLowerCase();
         return catName === "button" || (t.code || "").toUpperCase().startsWith("BTN-");
       });
 
       res.json({
         products: enrichedProducts,
-        fabrics: fabrics,
+        fabrics: enrichedFabrics,
         threads: threads,
         buttons: buttons,
-        trims: trims,
+        trims: enrichedTrims,
+        branches,
+        branch_inventory: branchInvRows,
+        branch_batches: branchBatchRows,
       });
     } catch (err) {
       console.error("❌ [INVENTORY ERROR] stocks.list failed:", err.message);
@@ -1395,6 +1579,7 @@ exports.stocks = {
       fabric_id,
       thread_id,
       button_id,
+      branch_id,
       quantity_delta,
       low_stock_threshold,
     } = req.body;
@@ -1443,6 +1628,19 @@ exports.stocks = {
 
         if (updateErr) throw updateErr;
 
+        if (branch_id && branch_id !== "all") {
+          await upsertBranchInventoryRow({
+            branchId: branch_id,
+            itemType: "fabric",
+            itemId: fabric_id,
+            itemName: fabric.name,
+            itemCode: fabric.code,
+            unit: "Meters",
+            quantityDelta: quantity_delta,
+            lowStockThreshold: low_stock_threshold,
+          });
+        }
+
         // Check fabric threshold and trigger auto-PO if needed
         await checkAndTriggerFabricAutoPO(fabric_id);
 
@@ -1489,6 +1687,19 @@ exports.stocks = {
 
           if (updateErr) throw updateErr;
 
+          if (branch_id && branch_id !== "all") {
+            await upsertBranchInventoryRow({
+              branchId: branch_id,
+              itemType: "trim",
+              itemId: effectiveTrimId,
+              itemName: trim.name,
+              itemCode: trim.code,
+              unit: trim.uom || "Pcs",
+              quantityDelta: quantity_delta,
+              lowStockThreshold: low_stock_threshold,
+            });
+          }
+
           return res.json(updatedTrim);
         }
 
@@ -1532,6 +1743,28 @@ exports.stocks = {
           .single();
 
         if (updateErr) throw updateErr;
+
+        if (branch_id && branch_id !== "all") {
+          const { data: prodRow } = await supabase
+            .from("products")
+            .select("id, name, art_number, product_type, category")
+            .eq("id", product_id)
+            .maybeSingle();
+          const isAcc =
+            String(prodRow?.product_type || "").toLowerCase() === "accessory" ||
+            String(prodRow?.category || "").toLowerCase() === "accessories";
+          await upsertBranchInventoryRow({
+            branchId: branch_id,
+            itemType: isAcc ? "accessory" : "product",
+            itemId: product_id,
+            itemName: prodRow?.name || `Product #${product_id}`,
+            itemCode: prodRow?.art_number || "",
+            size,
+            unit: "pcs",
+            quantityDelta: quantity_delta,
+            lowStockThreshold: low_stock_threshold,
+          });
+        }
 
         return res.json(updatedStock);
       }

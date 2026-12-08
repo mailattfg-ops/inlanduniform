@@ -1645,6 +1645,38 @@ exports.createQuotation = async (req, res) => {
 
     const fabricSamStep = updateFabricLatestSAMs(items);
 
+    const markSetFabricDraftsStep = (async () => {
+      try {
+        const draftIds = new Set();
+        if (Array.isArray(metrics_summary?.set_fabric_draft_ids)) {
+          metrics_summary.set_fabric_draft_ids.forEach((did) => {
+            if (did) draftIds.add(Number(did));
+          });
+        }
+        for (const it of items || []) {
+          const ids = it?.size_breakdown?.set_fabric_draft_ids;
+          if (Array.isArray(ids)) {
+            ids.forEach((did) => {
+              if (did) draftIds.add(Number(did));
+            });
+          }
+        }
+        const idList = Array.from(draftIds).filter((n) => !Number.isNaN(n) && n > 0);
+        if (idList.length > 0) {
+          await supabase
+            .from("department_set_fabric_drafts")
+            .update({
+              status: "Converted",
+              quotation_id: quote.id,
+              updated_at: new Date().toISOString(),
+            })
+            .in("id", idList);
+        }
+      } catch (sfErr) {
+        console.warn("Could not mark set fabric drafts as Converted:", sfErr.message);
+      }
+    })();
+
     const auditStep = (async () => {
       try {
         const { logAction } = require("../utils/logger");

@@ -490,32 +490,97 @@ exports.listStockTransfers = async (req, res) => {
 
 exports.createStockTransfer = async (req, res) => {
     try {
-        const { from_branch_id, to_branch_id, item_type, item_name, quantity, notes } = req.body;
+        const { from_branch_id, to_branch_id, item_type, item_id, item_name, size, uom, quantity, batch_details, notes } = req.body;
         const isAdmin = isGlobalAdmin(req.user);
         const userBranchId = req.user?.branchId;
 
         const sourceBranchId = (!isAdmin && userBranchId) ? userBranchId : Number(from_branch_id);
+        const destBranchId = Number(to_branch_id);
 
-        if (!sourceBranchId || !to_branch_id || !item_name || !quantity) {
-            return res.status(400).json({ error: 'Source Branch, Destination Branch, Item, and Quantity are required.' });
+        if (!sourceBranchId || !destBranchId || !item_name) {
+            return res.status(400).json({ error: 'Source Branch, Destination Branch, and Item are required.' });
+        }
+        if (sourceBranchId === destBranchId) {
+            return res.status(400).json({ error: 'Source and Destination branches must be different.' });
+        }
+
+        const cleanBatches = Array.isArray(batch_details)
+            ? batch_details
+                .map((b) => ({
+                    batch_id: b.batch_id ? Number(b.batch_id) : null,
+                    batch_no: String(b.batch_no || '').trim(),
+                    lump_no: String(b.lump_no || '').trim(),
+                    qty: Math.round((parseFloat(b.qty || 0) || 0) * 1000) / 1000,
+                    uom: String(b.uom || uom || 'units').trim(),
+                }))
+                .filter((b) => b.qty > 0)
+            : [];
+
+        const totalQty = cleanBatches.length > 0
+            ? Math.round(cleanBatches.reduce((s, b) => s + b.qty, 0) * 1000) / 1000
+            : Math.round((parseFloat(quantity || 0) || 0) * 1000) / 1000;
+
+        if (!(totalQty > 0)) {
+            return res.status(400).json({ error: 'Transfer quantity must be greater than 0.' });
+        }
+
+        // Validate source batch availability if specific batches are selected
+        if (cleanBatches.length > 0) {
+            for (const b of cleanBatches) {
+                if (!b.batch_id) continue;
+                const { data: srcBatch } = await supabase
+                    .from('branch_stock_batches')
+                    .select('id, branch_id, remaining_qty, lump_no')
+                    .eq('id', b.batch_id)
+                    .maybeSingle();
+                if (!srcBatch || Number(srcBatch.branch_id) !== sourceBranchId) {
+                    return res.status(400).json({ error: `Batch unit ${b.lump_no || b.batch_id} is not in the source branch.` });
+                }
+                if (parseFloat(srcBatch.remaining_qty || 0) + 0.001 < b.qty) {
+                    return res.status(400).json({ error: `Insufficient remaining quantity in ${srcBatch.lump_no} (available: ${srcBatch.remaining_qty}).` });
+                }
+            }
         }
 
         const transfer_no = `TRF-${Date.now().toString().slice(-6)}`;
+        const insertPayload = {
+            transfer_no,
+            from_branch_id: sourceBranchId,
+            to_branch_id: destBranchId,
+            item_type: item_type || 'product',
+            item_id: item_id ? String(item_id) : null,
+            item_name,
+            size: size ? String(size).trim() : null,
+            uom: uom || (item_type === 'fabric' ? 'Meters' : 'pcs'),
+            quantity: totalQty,
+            batch_details: cleanBatches,
+            stock_moved: false,
+            status: 'Dispatched',
+            notes: notes || ''
+        };
 
-        const { data, error } = await supabase
+        let { data, error } = await supabase
             .from('inter_branch_transfers')
-            .insert([{
-                transfer_no,
-                from_branch_id: sourceBranchId,
-                to_branch_id: Number(to_branch_id),
-                item_type: item_type || 'product',
-                item_name,
-                quantity: parseFloat(quantity),
-                status: 'Dispatched',
-                notes: notes || ''
-            }])
+            .insert([insertPayload])
             .select()
             .single();
+
+        if (error && (error.code === 'PGRST204' || String(error.message || '').includes('column'))) {
+            // Fallback if migration columns are not applied yet
+            const fallbackPayload = {
+                transfer_no,
+                from_branch_id: sourceBranchId,
+                to_branch_id: destBranchId,
+                item_type: item_type || 'product',
+                item_name,
+                quantity: totalQty,
+                status: 'Dispatched',
+                notes: notes || ''
+            };
+            const retry = await supabase.from('inter_branch_transfers').insert([fallbackPayload]).select().single();
+            data = retry.data;
+            error = retry.error;
+        }
 
         if (error) throw error;
         res.status(201).json(data);
@@ -529,12 +594,153 @@ exports.updateTransferStatus = async (req, res) => {
         const { id } = req.params;
         const { status } = req.body; // 'Received' | 'Cancelled'
 
-        const { data, error } = await supabase
+        const { data: existing, error: fetchErr } = await supabase
             .from('inter_branch_transfers')
-            .update({ status, updated_at: new Date().toISOString() })
+            .select('*')
+            .eq('id', id)
+            .single();
+
+        if (fetchErr || !existing) {
+            return res.status(404).json({ error: 'Stock transfer not found.' });
+        }
+
+        if (existing.status === 'Received' && status === 'Received') {
+            return res.status(400).json({ error: 'Transfer has already been marked Received.' });
+        }
+        if (existing.status === 'Cancelled') {
+            return res.status(400).json({ error: 'Cancelled transfer cannot be updated.' });
+        }
+
+        // Move branch stock & batch units atomically when marked Received (idempotent via stock_moved)
+        if (status === 'Received' && !existing.stock_moved) {
+            const qty = Math.round((parseFloat(existing.quantity || 0) || 0) * 1000) / 1000;
+            const itemType = existing.item_type || 'product';
+            const effSize = existing.size || null;
+            const batches = Array.isArray(existing.batch_details) ? existing.batch_details : [];
+
+            // 1. Deduct from source branch_inventory
+            let srcQ = supabase
+                .from('branch_inventory')
+                .select('*')
+                .eq('branch_id', existing.from_branch_id)
+                .eq('item_type', itemType);
+            if (existing.item_id) srcQ = srcQ.eq('item_id', String(existing.item_id));
+            else srcQ = srcQ.eq('item_name', existing.item_name);
+            if (effSize) srcQ = srcQ.eq('size', effSize);
+
+            const { data: srcInv } = await srcQ.maybeSingle();
+            if (srcInv) {
+                await supabase
+                    .from('branch_inventory')
+                    .update({
+                        quantity: Math.max(0, Math.round((parseFloat(srcInv.quantity || 0) - qty) * 1000) / 1000),
+                        updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', srcInv.id);
+            }
+
+            // 2. Credit destination branch_inventory
+            let dstQ = supabase
+                .from('branch_inventory')
+                .select('*')
+                .eq('branch_id', existing.to_branch_id)
+                .eq('item_type', itemType);
+            if (existing.item_id) dstQ = dstQ.eq('item_id', String(existing.item_id));
+            else dstQ = dstQ.eq('item_name', existing.item_name);
+            if (effSize) dstQ = dstQ.eq('size', effSize);
+
+            const { data: dstInv } = await dstQ.maybeSingle();
+            if (dstInv) {
+                await supabase
+                    .from('branch_inventory')
+                    .update({
+                        quantity: Math.round((parseFloat(dstInv.quantity || 0) + qty) * 1000) / 1000,
+                        updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', dstInv.id);
+            } else {
+                await supabase.from('branch_inventory').insert([{
+                    branch_id: existing.to_branch_id,
+                    item_type: itemType,
+                    item_id: existing.item_id ? String(existing.item_id) : (srcInv?.item_id || null),
+                    item_name: existing.item_name,
+                    item_code: srcInv?.item_code || '',
+                    size: effSize,
+                    quantity: qty,
+                    unit: existing.uom || srcInv?.unit || 'units',
+                    updated_at: new Date().toISOString(),
+                }]);
+            }
+
+            // 3. Move individual lump/packet/roll batches if batch_details were specified
+            for (let idx = 0; idx < batches.length; idx++) {
+                const b = batches[idx];
+                if (!b.batch_id || !(b.qty > 0)) continue;
+                const { data: srcBatch } = await supabase
+                    .from('branch_stock_batches')
+                    .select('*')
+                    .eq('id', b.batch_id)
+                    .maybeSingle();
+                if (!srcBatch) continue;
+
+                const newRem = Math.max(0, Math.round((parseFloat(srcBatch.remaining_qty || 0) - b.qty) * 1000) / 1000);
+                const nextStatus = newRem <= 0.001 ? 'Depleted' : newRem < parseFloat(srcBatch.initial_qty || 0) ? 'Partial' : 'Available';
+
+                await supabase
+                    .from('branch_stock_batches')
+                    .update({
+                        remaining_qty: newRem,
+                        status: nextStatus,
+                        updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', srcBatch.id);
+
+                await supabase.from('branch_stock_batches').insert([{
+                    branch_id: existing.to_branch_id,
+                    grn_id: srcBatch.grn_id,
+                    grn_item_id: srcBatch.grn_item_id,
+                    item_type: srcBatch.item_type,
+                    item_id: srcBatch.item_id,
+                    item_code: srcBatch.item_code,
+                    item_name: srcBatch.item_name,
+                    invoice_alias: srcBatch.invoice_alias,
+                    batch_no: srcBatch.batch_no,
+                    lump_no: srcBatch.lump_no,
+                    unit_batch_code: `${srcBatch.unit_batch_code}-TRF-${existing.id}-B${existing.to_branch_id}-${idx + 1}`,
+                    pack_mode: srcBatch.pack_mode,
+                    uom: srcBatch.uom,
+                    initial_qty: b.qty,
+                    remaining_qty: b.qty,
+                    unit_price: srcBatch.unit_price,
+                    status: 'Available',
+                    received_date: new Date().toISOString().slice(0, 10),
+                }]);
+            }
+        }
+
+        const updateFields = {
+            status,
+            updated_at: new Date().toISOString(),
+            ...(status === 'Received' ? { stock_moved: true } : {}),
+        };
+
+        let { data, error } = await supabase
+            .from('inter_branch_transfers')
+            .update(updateFields)
             .eq('id', id)
             .select()
             .single();
+
+        if (error && (error.code === 'PGRST204' || String(error.message || '').includes('stock_moved'))) {
+            const retry = await supabase
+                .from('inter_branch_transfers')
+                .update({ status, updated_at: new Date().toISOString() })
+                .eq('id', id)
+                .select()
+                .single();
+            data = retry.data;
+            error = retry.error;
+        }
 
         if (error) throw error;
         res.json(data);

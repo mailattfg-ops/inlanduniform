@@ -19,19 +19,24 @@ function getPackPrefix(packMode) {
   }
 }
 
-function normalizeLumpDetails(item) {
+function formatBatchLumpNo(batchNo, index) {
+  const seq = String(index + 1).padStart(2, '0');
+  const cleanBatch = String(batchNo || '').trim();
+  return cleanBatch ? `${cleanBatch}/${seq}` : seq;
+}
+
+function normalizeLumpDetails(item, batchNo) {
   const packMode = ['lump', 'packet', 'roll', 'unit'].includes(item.pack_mode)
     ? item.pack_mode
     : item.item_type === 'fabric'
       ? 'lump'
       : 'unit';
   const uom = item.uom || (item.item_type === 'fabric' ? 'Meters' : 'Pcs');
-  const prefix = getPackPrefix(packMode);
 
   let lumps = Array.isArray(item.lump_details) ? item.lump_details : [];
   lumps = lumps
     .map((l, idx) => ({
-      lump_no: String(l.lump_no || `${prefix}-${idx + 1}`).trim(),
+      lump_no: String(l.lump_no || formatBatchLumpNo(batchNo, idx)).trim(),
       qty: round3(parseFloat(l.qty || 0)),
       uom: String(l.uom || uom).trim(),
       label: l.label ? String(l.label).trim() : '',
@@ -46,7 +51,7 @@ function normalizeLumpDetails(item) {
     if (perUnit > 0) {
       for (let i = 0; i < count; i++) {
         lumps.push({
-          lump_no: `${prefix}-${i + 1}`,
+          lump_no: formatBatchLumpNo(batchNo, i),
           qty: perUnit,
           uom,
           label: '',
@@ -54,7 +59,7 @@ function normalizeLumpDetails(item) {
       }
     } else if (explicitTotal > 0) {
       lumps.push({
-        lump_no: `${prefix}-1`,
+        lump_no: formatBatchLumpNo(batchNo, 0),
         qty: explicitTotal,
         uom,
         label: '',
@@ -79,7 +84,7 @@ function normalizeGrnItems(items, vendorInvoiceNo) {
     if (!itemId || !itemName) continue;
 
     const batchNo = String(raw.batch_no || vendorInvoiceNo || '').trim();
-    const { packMode, uom, lumps } = normalizeLumpDetails({ ...raw, item_type: itemType });
+    const { packMode, uom, lumps } = normalizeLumpDetails({ ...raw, item_type: itemType }, batchNo);
     const totalQty = lumps.length > 0
       ? round3(lumps.reduce((s, l) => s + l.qty, 0))
       : round3(parseFloat(raw.total_qty || 0));
@@ -575,15 +580,16 @@ exports.approve = async (req, res) => {
     // 1. Build lump / packet / roll wise batch rows
     const batchRows = [];
     for (const item of itemsToPost) {
+      const itemBatch = item.batch_no || effectiveInvoiceNo;
       const lumps = Array.isArray(item.lump_details) && item.lump_details.length > 0
         ? item.lump_details
-        : [{ lump_no: `${getPackPrefix(item.pack_mode)}-1`, qty: round3(item.total_qty), uom: item.uom }];
+        : [{ lump_no: formatBatchLumpNo(itemBatch, 0), qty: round3(item.total_qty), uom: item.uom }];
 
       for (let idx = 0; idx < lumps.length; idx++) {
         const l = lumps[idx];
         const qty = round3(parseFloat(l.qty || 0));
         if (qty <= 0) continue;
-        const lumpNo = String(l.lump_no || `${getPackPrefix(item.pack_mode)}-${idx + 1}`).trim();
+        const lumpNo = String(l.lump_no || formatBatchLumpNo(itemBatch, idx)).trim();
         batchRows.push({
           branch_id: existing.branch_id,
           grn_id: existing.id,

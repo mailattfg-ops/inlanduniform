@@ -1453,8 +1453,17 @@ exports.stocks = {
             branch_name: branchMap.get(bId)?.name || `Branch #${bId}`,
             branch_code: branchMap.get(bId)?.code || "",
             quantity: 0,
+            sizes: [],
           };
-          cur.quantity += parseFloat(row.quantity || 0);
+          const rowQty = parseFloat(row.quantity || 0);
+          cur.quantity += rowQty;
+          if (row.size) {
+            cur.sizes.push({
+              size: row.size,
+              quantity: rowQty,
+              reserved_quantity: parseFloat(row.reserved_quantity || 0),
+            });
+          }
           byBranch.set(bId, cur);
         }
         return Array.from(byBranch.values());

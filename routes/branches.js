@@ -31,4 +31,8 @@ router.put('/transfers/:id/status', authMiddleware, checkPermission(['branch_tra
 router.get('/:branchId/stock-summary', authMiddleware, branchController.getBranchStockSummary);
 router.post('/purchase-batch', authMiddleware, branchController.createPurchaseBatch);
 
+// Warehouse Rack Storage & Move Rack Items
+router.get('/rack-movements', authMiddleware, branchController.listRackMovements);
+router.post('/rack-move', authMiddleware, checkPermission(['move_inventory', 'manage_inventory', 'branch_transfers', 'manage_system']), branchController.moveRackItems);
+
 module.exports = router;

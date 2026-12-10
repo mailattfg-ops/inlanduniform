@@ -77,6 +77,7 @@ app.use("/api/measurement-tokens", require("./routes/measurementTokens.js"));
 app.use("/api/taxes", require("./routes/taxMaster.js"));
 app.use("/api/hsn-masters", require("./routes/hsnMasters.js"));
 app.use("/api/hsn", require("./routes/hsnMasters.js"));
+app.use("/api/accounts", require("./routes/accounts.js"));
 app.use("/api/roles", require("./routes/roles.js"));
 app.use("/api/measures", require("./routes/measures.js"));
 app.use("/api/zones", require("./routes/zones.js"));

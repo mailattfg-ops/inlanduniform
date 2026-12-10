@@ -1,6 +1,7 @@
 const supabase = require('../config/supabase');
 const { ensureStockRecord } = require('../services/inventoryService');
 const { isColumnError } = require('../utils/columnsExcept');
+const { parseAndFormatRackSlot } = require('../utils/rackSlot');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
@@ -35,12 +36,16 @@ function normalizeLumpDetails(item, batchNo) {
 
   let lumps = Array.isArray(item.lump_details) ? item.lump_details : [];
   lumps = lumps
-    .map((l, idx) => ({
-      lump_no: String(l.lump_no || formatBatchLumpNo(batchNo, idx)).trim(),
-      qty: round3(parseFloat(l.qty || 0)),
-      uom: String(l.uom || uom).trim(),
-      label: l.label ? String(l.label).trim() : '',
-    }))
+    .map((l, idx) => {
+      const rackInfo = parseAndFormatRackSlot(l);
+      return {
+        lump_no: String(l.lump_no || formatBatchLumpNo(batchNo, idx)).trim(),
+        qty: round3(parseFloat(l.qty || 0)),
+        uom: String(l.uom || uom).trim(),
+        label: l.label ? String(l.label).trim() : '',
+        ...(rackInfo || { rack_no: null, rack_section: null, rack_layer: null, rack_slot: null }),
+      };
+    })
     .filter((l) => l.qty > 0);
 
   if (lumps.length === 0) {
@@ -590,6 +595,7 @@ exports.approve = async (req, res) => {
         const qty = round3(parseFloat(l.qty || 0));
         if (qty <= 0) continue;
         const lumpNo = String(l.lump_no || formatBatchLumpNo(itemBatch, idx)).trim();
+        const rackInfo = parseAndFormatRackSlot(l);
         batchRows.push({
           branch_id: existing.branch_id,
           grn_id: existing.id,
@@ -607,6 +613,10 @@ exports.approve = async (req, res) => {
           initial_qty: qty,
           remaining_qty: qty,
           unit_price: round2(item.unit_price),
+          rack_no: rackInfo?.rack_no ?? null,
+          rack_section: rackInfo?.rack_section ?? null,
+          rack_layer: rackInfo?.rack_layer ?? null,
+          rack_slot: rackInfo?.rack_slot ?? null,
           status: 'Available',
           received_date: existing.received_date || new Date().toISOString().slice(0, 10),
         });
@@ -774,6 +784,10 @@ exports.approve = async (req, res) => {
     } catch (logErr) {
       console.warn('[GRN] Audit log failed:', logErr.message);
     }
+
+    // Best-effort double-entry accounting journal
+    const { postGrnApprovalJournal } = require('../services/accountingService');
+    await postGrnApprovalJournal({ grn: approvedGrn, items: itemsToPost, userId: req.user?.id });
 
     res.json({ ...approvedGrn, items: itemsToPost, batches_created: batchRows.length });
   } catch (err) {

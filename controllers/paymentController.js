@@ -387,6 +387,20 @@ exports.recordPayment = async (req, res) => {
             }
         }
 
+        const { postPaymentJournal } = require('../services/accountingService');
+        await postPaymentJournal({
+            payment: {
+                ...newPayment,
+                payment_mode: effectivePaymentMethod,
+                receipt_no: newPayment.voucher_no || voucher_no,
+                payment_date: effectivePaidAt,
+                organization_id: targetInvoice?.organization_id || quotation?.organization_id || null,
+                branch_id: targetInvoice?.branch_id || quotation?.branch_id || req.user?.branchId || null,
+            },
+            orgName: targetInvoice?.customer_name || quotation?.organizations?.name || null,
+            userId: req.user?.id,
+        });
+
         res.status(201).json({
             message: 'Payment recorded successfully',
             payment: newPayment,

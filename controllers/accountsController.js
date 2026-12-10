@@ -1,0 +1,464 @@
+const supabase = require('../config/supabase');
+const { postJournalEntry } = require('../services/accountingService');
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+async function fetchHeadsAndLines({ branch_id, from_date, to_date } = {}) {
+  const { data: heads, error: hErr } = await supabase
+    .from('account_heads')
+    .select('*')
+    .order('code', { ascending: true });
+  if (hErr) throw hErr;
+
+  let jQuery = supabase
+    .from('journal_entry_lines')
+    .select('id, journal_id, account_head_id, account, debit, credit, branch_id, description, contact, created_at, journal_entries!inner(id, journal_no, date, title, reference_no, source_type, branch_id, status)');
+
+  if (branch_id && branch_id !== 'all' && branch_id !== 'ALL') {
+    jQuery = jQuery.eq('journal_entries.branch_id', Number(branch_id));
+  }
+  if (from_date) jQuery = jQuery.gte('journal_entries.date', from_date);
+  if (to_date) jQuery = jQuery.lte('journal_entries.date', to_date);
+
+  const { data: lines, error: lErr } = await jQuery;
+  if (lErr) throw lErr;
+
+  return { heads: heads || [], lines: lines || [] };
+}
+
+function computeHeadBalances(heads, lines, includeOpening = true) {
+  const headByName = new Map(heads.map((h) => [h.name.toLowerCase(), h]));
+  const stats = new Map();
+  for (const h of heads) {
+    stats.set(h.id, { debit_total: 0, credit_total: 0 });
+  }
+
+  for (const ln of lines) {
+    let hid = ln.account_head_id;
+    if (!hid && ln.account) {
+      const matched = headByName.get(String(ln.account).trim().toLowerCase());
+      if (matched) hid = matched.id;
+    }
+    if (!hid || !stats.has(hid)) continue;
+    const st = stats.get(hid);
+    st.debit_total = round2(st.debit_total + (parseFloat(ln.debit || 0) || 0));
+    st.credit_total = round2(st.credit_total + (parseFloat(ln.credit || 0) || 0));
+  }
+
+  return heads.map((h) => {
+    const st = stats.get(h.id) || { debit_total: 0, credit_total: 0 };
+    let openDr = 0;
+    let openCr = 0;
+    if (includeOpening && Number(h.opening_balance || 0) > 0) {
+      if (h.opening_balance_type === 'CREDIT') openCr = Number(h.opening_balance);
+      else openDr = Number(h.opening_balance);
+    }
+    const netDr = round2(openDr + st.debit_total);
+    const netCr = round2(openCr + st.credit_total);
+    const balance =
+      h.normal_balance === 'CREDIT'
+        ? round2(netCr - netDr)
+        : round2(netDr - netCr);
+
+    return {
+      ...h,
+      debit_total: netDr,
+      credit_total: netCr,
+      balance,
+    };
+  });
+}
+
+exports.listHeads = async (req, res) => {
+  try {
+    const { branch_id, to_date } = req.query;
+    const { heads, lines } = await fetchHeadsAndLines({ branch_id, to_date });
+    const enriched = computeHeadBalances(heads, lines, true);
+    res.json(enriched);
+  } catch (err) {
+    console.error('[Accounts] listHeads error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.createHead = async (req, res) => {
+  try {
+    const {
+      parent_id,
+      name,
+      code,
+      opening_balance = 0,
+      opening_balance_type,
+      description,
+    } = req.body || {};
+
+    if (!parent_id || !String(name || '').trim()) {
+      return res.status(400).json({ error: 'Parent Account Group and Account Name are required.' });
+    }
+
+    const { data: parent, error: pErr } = await supabase
+      .from('account_heads')
+      .select('*')
+      .eq('id', Number(parent_id))
+      .single();
+
+    if (pErr || !parent) {
+      return res.status(404).json({ error: 'Selected parent account group not found.' });
+    }
+
+    let finalCode = String(code || '').trim();
+    if (!finalCode) {
+      const { data: siblings } = await supabase
+        .from('account_heads')
+        .select('code')
+        .eq('parent_id', parent.id);
+      const baseNum = parseInt(parent.code, 10) || 9000;
+      const used = new Set((siblings || []).map((s) => s.code));
+      let candidate = baseNum + 1;
+      while (used.has(String(candidate))) candidate += 1;
+      finalCode = String(candidate);
+    }
+
+    const { data, error } = await supabase
+      .from('account_heads')
+      .insert([
+        {
+          code: finalCode,
+          name: String(name).trim(),
+          statement_type: parent.statement_type,
+          primary_category: parent.primary_category,
+          account_group: parent.account_group,
+          zoho_account_type: parent.zoho_account_type,
+          normal_balance: parent.normal_balance,
+          parent_id: parent.id,
+          is_group: false,
+          is_system: false,
+          is_active: true,
+          opening_balance: Math.max(0, round2(parseFloat(opening_balance || 0) || 0)),
+          opening_balance_type: opening_balance_type || parent.normal_balance,
+          description: description ? String(description).trim() : null,
+        },
+      ])
+      .select()
+      .single();
+
+    if (error) throw error;
+    res.status(201).json(data);
+  } catch (err) {
+    console.error('[Accounts] createHead error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.updateHead = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: existing, error: fErr } = await supabase
+      .from('account_heads')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (fErr || !existing) return res.status(404).json({ error: 'Account head not found.' });
+
+    const { name, code, opening_balance, opening_balance_type, description, is_active } = req.body || {};
+    const updates = { updated_at: new Date().toISOString() };
+    if (name !== undefined && String(name).trim()) updates.name = String(name).trim();
+    if (code !== undefined && String(code).trim() && !existing.is_system) updates.code = String(code).trim();
+    if (opening_balance !== undefined) updates.opening_balance = Math.max(0, round2(parseFloat(opening_balance || 0) || 0));
+    if (opening_balance_type !== undefined) updates.opening_balance_type = opening_balance_type;
+    if (description !== undefined) updates.description = description || null;
+    if (is_active !== undefined && !existing.is_system) updates.is_active = Boolean(is_active);
+
+    const { data, error } = await supabase
+      .from('account_heads')
+      .update(updates)
+      .eq('id', id)
+      .select()
+      .single();
+    if (error) throw error;
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.deleteHead = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: existing } = await supabase.from('account_heads').select('*').eq('id', id).single();
+    if (!existing) return res.status(404).json({ error: 'Account head not found.' });
+    if (existing.is_system || existing.is_group) {
+      return res.status(400).json({ error: 'System and primary group accounts cannot be deleted.' });
+    }
+
+    const { count: childCount } = await supabase
+      .from('account_heads')
+      .select('id', { count: 'exact', head: true })
+      .eq('parent_id', id);
+    if ((childCount || 0) > 0) {
+      return res.status(400).json({ error: 'Cannot delete an account with sub-accounts.' });
+    }
+
+    const { count: lineCount } = await supabase
+      .from('journal_entry_lines')
+      .select('id', { count: 'exact', head: true })
+      .eq('account_head_id', id);
+    if ((lineCount || 0) > 0) {
+      return res.status(400).json({ error: 'Account has posted transactions. Deactivate it instead.' });
+    }
+
+    const { error } = await supabase.from('account_heads').delete().eq('id', id);
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getHeadLedger = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { branch_id, from_date, to_date } = req.query;
+
+    const { data: head, error: hErr } = await supabase
+      .from('account_heads')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (hErr || !head) return res.status(404).json({ error: 'Account head not found.' });
+
+    let q = supabase
+      .from('journal_entry_lines')
+      .select('*, journal_entries!inner(id, journal_no, date, title, reference_no, source_type, branch_id, notes)')
+      .or(`account_head_id.eq.${head.id},account.ilike.${head.name}`)
+      .order('id', { ascending: true });
+
+    if (branch_id && branch_id !== 'all' && branch_id !== 'ALL') {
+      q = q.eq('journal_entries.branch_id', Number(branch_id));
+    }
+    if (from_date) q = q.gte('journal_entries.date', from_date);
+    if (to_date) q = q.lte('journal_entries.date', to_date);
+
+    const { data: lines, error: lErr } = await q;
+    if (lErr) throw lErr;
+
+    let running = Number(head.opening_balance || 0);
+    if (head.opening_balance_type !== head.normal_balance) {
+      running = -running;
+    }
+
+    const sorted = (lines || []).sort((a, b) =>
+      String(a.journal_entries?.date || '').localeCompare(String(b.journal_entries?.date || ''))
+    );
+
+    const entries = sorted.map((ln) => {
+      const dr = round2(ln.debit);
+      const cr = round2(ln.credit);
+      running = head.normal_balance === 'CREDIT' ? round2(running + cr - dr) : round2(running + dr - cr);
+      return {
+        id: ln.id,
+        date: ln.journal_entries?.date,
+        journal_no: ln.journal_entries?.journal_no,
+        reference_no: ln.journal_entries?.reference_no,
+        source_type: ln.journal_entries?.source_type || 'Manual',
+        title: ln.journal_entries?.title,
+        contact: ln.contact,
+        description: ln.description,
+        debit: dr,
+        credit: cr,
+        running_balance: running,
+      };
+    });
+
+    res.json({
+      account: head,
+      opening_balance: Number(head.opening_balance || 0),
+      opening_balance_type: head.opening_balance_type,
+      closing_balance: running,
+      entries,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.listJournals = async (req, res) => {
+  try {
+    const { branch_id, source_type, from_date, to_date } = req.query;
+    let q = supabase
+      .from('journal_entries')
+      .select('*, branches(id, code, name), journal_entry_lines(*)')
+      .order('date', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(200);
+
+    if (branch_id && branch_id !== 'all' && branch_id !== 'ALL') q = q.eq('branch_id', Number(branch_id));
+    if (source_type && source_type !== 'ALL') q = q.eq('source_type', source_type);
+    if (from_date) q = q.gte('date', from_date);
+    if (to_date) q = q.lte('date', to_date);
+
+    const { data, error } = await q;
+    if (error) throw error;
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.createManualJournal = async (req, res) => {
+  try {
+    const { organization_id, branch_id, date, title, reference_no, notes, lines } = req.body || {};
+    if (!String(title || '').trim()) {
+      return res.status(400).json({ error: 'Journal title is required.' });
+    }
+    const created = await postJournalEntry({
+      organization_id: organization_id || null,
+      branch_id: branch_id || null,
+      date,
+      title: String(title).trim(),
+      reference_no: reference_no || null,
+      source_type: 'Manual',
+      source_id: null,
+      notes: notes || null,
+      lines,
+      created_by: req.user?.id,
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+};
+
+exports.getProfitAndLoss = async (req, res) => {
+  try {
+    const { branch_id, from_date, to_date } = req.query;
+    const { heads, lines } = await fetchHeadsAndLines({ branch_id, from_date, to_date });
+    const withBal = computeHeadBalances(heads, lines, false);
+
+    const plHeads = withBal.filter((h) => h.statement_type === 'PL');
+    const incomeGroups = ['Sales', 'Direct Income'];
+    const expenseGroups = ['Purchase', 'Direct Expense', 'Indirect Expense'];
+
+    const buildSection = (groupNames) =>
+      groupNames.map((gName) => {
+        const items = plHeads.filter((h) => h.account_group === gName && !h.is_group);
+        const groupHead = plHeads.find((h) => h.account_group === gName && h.is_group);
+        const total = round2((groupHead?.balance || 0) + items.reduce((s, i) => s + (i.balance || 0), 0));
+        return {
+          group: gName,
+          total,
+          accounts: items.filter((i) => Math.abs(i.balance) > 0.001),
+        };
+      });
+
+    const income = buildSection(incomeGroups);
+    const expenses = buildSection(expenseGroups);
+    const totalIncome = round2(income.reduce((s, g) => s + g.total, 0));
+    const totalExpenses = round2(expenses.reduce((s, g) => s + g.total, 0));
+    const netProfit = round2(totalIncome - totalExpenses);
+
+    res.json({
+      income,
+      expenses,
+      total_income: totalIncome,
+      total_expenses: totalExpenses,
+      net_profit: netProfit,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getBalanceSheet = async (req, res) => {
+  try {
+    const { branch_id, to_date } = req.query;
+    const { heads, lines } = await fetchHeadsAndLines({ branch_id, to_date });
+    const withBal = computeHeadBalances(heads, lines, true);
+
+    const plHeads = computeHeadBalances(heads, lines, false).filter((h) => h.statement_type === 'PL');
+    const plIncome = round2(plHeads.filter((h) => h.primary_category === 'Income').reduce((s, h) => s + h.balance, 0));
+    const plExpense = round2(plHeads.filter((h) => h.primary_category === 'Expense').reduce((s, h) => s + h.balance, 0));
+    const netProfit = round2(plIncome - plExpense);
+
+    const bsHeads = withBal.filter((h) => h.statement_type === 'BS');
+    const assetGroups = [
+      'Fixed Asset',
+      'Closing Stock',
+      'Deposit (Asset)',
+      'Loans & Advance (Asset)',
+      'Sundry Debtor',
+      'Cash in Hand',
+      'Bank Accounts',
+    ];
+    const liabilityGroups = [
+      'Capital Account',
+      'Loan (Liability)',
+      'Duties and Taxes',
+      'Sundry Creditors',
+    ];
+
+    const buildSection = (groupNames) =>
+      groupNames.map((gName) => {
+        const items = bsHeads.filter((h) => h.account_group === gName && !h.is_group);
+        const groupHead = bsHeads.find((h) => h.account_group === gName && h.is_group);
+        const total = round2((groupHead?.balance || 0) + items.reduce((s, i) => s + (i.balance || 0), 0));
+        return {
+          group: gName,
+          total,
+          accounts: items.filter((i) => Math.abs(i.balance) > 0.001),
+        };
+      });
+
+    const assets = buildSection(assetGroups);
+    const liabilities = buildSection(liabilityGroups);
+    const totalAssets = round2(assets.reduce((s, g) => s + g.total, 0));
+    const totalLiabilitiesOnly = round2(liabilities.reduce((s, g) => s + g.total, 0));
+    const totalLiabilitiesAndEquity = round2(totalLiabilitiesOnly + netProfit);
+
+    res.json({
+      assets,
+      liabilities,
+      net_profit: netProfit,
+      total_assets: totalAssets,
+      total_liabilities: totalLiabilitiesAndEquity,
+      difference: round2(totalAssets - totalLiabilitiesAndEquity),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getTrialBalance = async (req, res) => {
+  try {
+    const { branch_id, from_date, to_date } = req.query;
+    const { heads, lines } = await fetchHeadsAndLines({ branch_id, from_date, to_date });
+    const withBal = computeHeadBalances(heads, lines, true);
+
+    const rows = withBal
+      .filter((h) => Math.abs(h.debit_total) > 0.001 || Math.abs(h.credit_total) > 0.001)
+      .map((h) => {
+        const net = round2(h.debit_total - h.credit_total);
+        return {
+          id: h.id,
+          code: h.code,
+          name: h.name,
+          account_group: h.account_group,
+          statement_type: h.statement_type,
+          debit: net > 0 ? net : 0,
+          credit: net < 0 ? Math.abs(net) : 0,
+        };
+      });
+
+    const totalDebit = round2(rows.reduce((s, r) => s + r.debit, 0));
+    const totalCredit = round2(rows.reduce((s, r) => s + r.credit, 0));
+
+    res.json({
+      rows,
+      total_debit: totalDebit,
+      total_credit: totalCredit,
+      is_balanced: Math.abs(totalDebit - totalCredit) <= 0.05,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};

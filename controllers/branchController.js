@@ -780,3 +780,189 @@ exports.createPurchaseBatch = async (req, res) => {
         res.status(500).json({ error: err.message });
     }
 };
+
+// 7. Warehouse Rack Storage & Move Rack Items (Rack > Section > Layer, e.g. 1A1, 3B2)
+exports.listRackMovements = async (req, res) => {
+    try {
+        const { branch_id, rack_slot, search } = req.query;
+        const isAdmin = isGlobalAdmin(req.user);
+        const userBranchId = req.user?.branchId;
+        const targetBranchId = (!isAdmin && userBranchId)
+            ? Number(userBranchId)
+            : (branch_id && branch_id !== 'all' && branch_id !== 'ALL' ? Number(branch_id) : null);
+
+        let query = supabase
+            .from('rack_movement_logs')
+            .select('*, branches(id, code, name)')
+            .order('created_at', { ascending: false })
+            .limit(200);
+
+        if (targetBranchId) query = query.eq('branch_id', targetBranchId);
+        if (rack_slot) {
+            const s = String(rack_slot).trim().toUpperCase();
+            query = query.or(`from_slot.eq.${s},to_slot.eq.${s}`);
+        }
+
+        const { data, error } = await query;
+        if (error) throw error;
+
+        let rows = data || [];
+        if (search && String(search).trim()) {
+            const q = String(search).trim().toLowerCase();
+            rows = rows.filter(
+                (r) =>
+                    (r.item_name || '').toLowerCase().includes(q) ||
+                    (r.batch_no || '').toLowerCase().includes(q) ||
+                    (r.lump_no || '').toLowerCase().includes(q) ||
+                    (r.from_slot || '').toLowerCase().includes(q) ||
+                    (r.to_slot || '').toLowerCase().includes(q)
+            );
+        }
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+exports.moveRackItems = async (req, res) => {
+    try {
+        const { parseAndFormatRackSlot } = require('../utils/rackSlot');
+        const { branch_id, moves } = req.body || {};
+        const isAdmin = isGlobalAdmin(req.user);
+        const userBranchId = req.user?.branchId;
+        const targetBranchId = (!isAdmin && userBranchId) ? Number(userBranchId) : Number(branch_id);
+
+        if (!targetBranchId || !Array.isArray(moves) || moves.length === 0) {
+            return res.status(400).json({ error: 'Branch ID and at least one rack move item are required.' });
+        }
+
+        const movedBy = req.user?.id ? String(req.user.id) : null;
+        const movedByName = req.user?.fullName || req.user?.full_name || req.user?.name || req.user?.email || 'Warehouse Staff';
+        const results = [];
+
+        for (let idx = 0; idx < moves.length; idx++) {
+            const mv = moves[idx];
+            const dest = parseAndFormatRackSlot({
+                rack_no: mv.to_rack_no,
+                rack_section: mv.to_rack_section,
+                rack_layer: mv.to_rack_layer,
+                rack_slot: mv.to_slot,
+            });
+            if (!dest) {
+                return res.status(400).json({ error: 'Valid destination Rack (>0), Section (A-Z), and Layer (1=Top, 2=Mid, 3=Low) are required.' });
+            }
+
+            const { data: srcBatch, error: fetchErr } = await supabase
+                .from('branch_stock_batches')
+                .select('*')
+                .eq('id', mv.batch_id)
+                .single();
+
+            if (fetchErr || !srcBatch) {
+                return res.status(404).json({ error: `Stock batch #${mv.batch_id} not found.` });
+            }
+            if (Number(srcBatch.branch_id) !== targetBranchId) {
+                return res.status(403).json({ error: `Batch ${srcBatch.lump_no} does not belong to the selected branch.` });
+            }
+
+            const availQty = Math.round((parseFloat(srcBatch.remaining_qty || 0) || 0) * 1000) / 1000;
+            if (availQty <= 0) {
+                return res.status(400).json({ error: `Batch ${srcBatch.lump_no} has no remaining quantity to move.` });
+            }
+
+            const moveQty = mv.move_qty !== undefined && mv.move_qty !== '' && mv.move_qty !== null
+                ? Math.round((parseFloat(mv.move_qty) || 0) * 1000) / 1000
+                : availQty;
+
+            if (moveQty <= 0 || moveQty > availQty + 0.001) {
+                return res.status(400).json({ error: `Invalid move quantity (${moveQty}) for ${srcBatch.lump_no} (available: ${availQty}).` });
+            }
+
+            const fromSlot = srcBatch.rack_slot || 'Unassigned';
+            const isFullMove = Math.abs(moveQty - availQty) <= 0.001;
+
+            if (isFullMove) {
+                const { data: updated, error: upErr } = await supabase
+                    .from('branch_stock_batches')
+                    .update({
+                        rack_no: dest.rack_no,
+                        rack_section: dest.rack_section,
+                        rack_layer: dest.rack_layer,
+                        rack_slot: dest.rack_slot,
+                        updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', srcBatch.id)
+                    .select()
+                    .single();
+                if (upErr) throw upErr;
+                results.push(updated);
+            } else {
+                const newSrcRem = Math.max(0, Math.round((availQty - moveQty) * 1000) / 1000);
+                const srcStatus = newSrcRem <= 0.001 ? 'Depleted' : 'Partial';
+                await supabase
+                    .from('branch_stock_batches')
+                    .update({
+                        remaining_qty: newSrcRem,
+                        status: srcStatus,
+                        updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', srcBatch.id);
+
+                const { data: inserted, error: insErr } = await supabase
+                    .from('branch_stock_batches')
+                    .insert([{
+                        branch_id: srcBatch.branch_id,
+                        grn_id: srcBatch.grn_id,
+                        grn_item_id: srcBatch.grn_item_id,
+                        item_type: srcBatch.item_type,
+                        item_id: srcBatch.item_id,
+                        item_code: srcBatch.item_code,
+                        item_name: srcBatch.item_name,
+                        invoice_alias: srcBatch.invoice_alias,
+                        batch_no: srcBatch.batch_no,
+                        lump_no: srcBatch.lump_no,
+                        unit_batch_code: `${srcBatch.unit_batch_code}-RM-${Date.now()}-${idx + 1}`,
+                        pack_mode: srcBatch.pack_mode,
+                        uom: srcBatch.uom,
+                        initial_qty: moveQty,
+                        remaining_qty: moveQty,
+                        unit_price: srcBatch.unit_price,
+                        rack_no: dest.rack_no,
+                        rack_section: dest.rack_section,
+                        rack_layer: dest.rack_layer,
+                        rack_slot: dest.rack_slot,
+                        status: 'Available',
+                        received_date: srcBatch.received_date,
+                    }])
+                    .select()
+                    .single();
+                if (insErr) throw insErr;
+                results.push(inserted);
+            }
+
+            await supabase.from('rack_movement_logs').insert([{
+                branch_id: targetBranchId,
+                batch_id: srcBatch.id,
+                item_type: srcBatch.item_type,
+                item_id: srcBatch.item_id,
+                item_name: srcBatch.item_name,
+                batch_no: srcBatch.batch_no,
+                lump_no: srcBatch.lump_no,
+                quantity: moveQty,
+                uom: srcBatch.uom || 'units',
+                from_slot: fromSlot,
+                to_slot: dest.rack_slot,
+                to_rack_no: dest.rack_no,
+                to_rack_section: dest.rack_section,
+                to_rack_layer: dest.rack_layer,
+                notes: mv.notes ? String(mv.notes).trim() : null,
+                moved_by: movedBy,
+                moved_by_name: movedByName,
+            }]);
+        }
+
+        res.json({ success: true, moved_count: results.length, items: results });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};

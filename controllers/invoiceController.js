@@ -391,6 +391,13 @@ exports.createInvoice = async (req, res) => {
             ...dueInfo
         };
 
+        const { postInvoiceJournal } = require('../services/accountingService');
+        await postInvoiceJournal({
+            invoice: { ...invoice, tax_amount: totalTax, total_amount: totalAmount },
+            orgName: customerProfile?.name || customer_name,
+            userId: req.user?.id
+        });
+
         res.status(201).json(formattedInvoice);
     } catch (err) {
         console.error('[createInvoice] Error:', err);

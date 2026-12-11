@@ -75,20 +75,24 @@ function normalizeLumpDetails(item, batchNo) {
   return { packMode, uom, lumps };
 }
 
-function normalizeGrnItems(items, vendorInvoiceNo) {
+function normalizeGrnItems(items, vendorInvoiceNo, grnNumber = null) {
   const normalized = [];
   let subtotalAmount = 0;
   let totalTaxAmount = 0;
+  let lineIdx = 0;
 
   for (const raw of items || []) {
     const itemType = ['fabric', 'trim', 'accessory'].includes(raw.item_type)
       ? raw.item_type
       : 'fabric';
-    const itemId = String(raw.item_id || '').trim();
-    const itemName = String(raw.item_name || '').trim();
-    if (!itemId || !itemName) continue;
+    const itemId = raw.item_id ? String(raw.item_id).trim() : null;
+    const invoiceAlias = raw.invoice_alias ? String(raw.invoice_alias).trim() : null;
+    const itemName = String(raw.item_name || invoiceAlias || '').trim();
+    if (!itemName) continue;
 
-    const batchNo = String(raw.batch_no || vendorInvoiceNo || '').trim();
+    const batchNo = grnNumber
+      ? `${grnNumber}/B${lineIdx + 1}`
+      : String(raw.batch_no || vendorInvoiceNo || '').trim();
     const { packMode, uom, lumps } = normalizeLumpDetails({ ...raw, item_type: itemType }, batchNo);
     const totalQty = lumps.length > 0
       ? round3(lumps.reduce((s, l) => s + l.qty, 0))
@@ -107,13 +111,14 @@ function normalizeGrnItems(items, vendorInvoiceNo) {
 
     subtotalAmount = round2(subtotalAmount + baseAmount);
     totalTaxAmount = round2(totalTaxAmount + taxAmount);
+    lineIdx++;
 
     normalized.push({
       item_type: itemType,
       item_id: itemId,
       item_code: raw.item_code ? String(raw.item_code).trim() : null,
       item_name: itemName,
-      invoice_alias: raw.invoice_alias ? String(raw.invoice_alias).trim() : null,
+      invoice_alias: invoiceAlias,
       batch_no: batchNo,
       size: raw.size ? String(raw.size).trim() : null,
       pack_mode: packMode,
@@ -152,6 +157,17 @@ async function generateGrnNumber() {
   }
   return `${prefix}${String(nextSeq).padStart(4, '0')}`;
 }
+
+exports.getNextNumber = async (req, res) => {
+  try {
+    const grnNumber = await generateGrnNumber();
+    const currentDate = new Date().toISOString().slice(0, 10);
+    res.json({ grn_number: grnNumber, current_date: currentDate });
+  } catch (err) {
+    console.error('[GRN] getNextNumber error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
 
 exports.list = async (req, res) => {
   try {
@@ -248,31 +264,34 @@ exports.create = async (req, res) => {
       vendor_name,
       vendor_invoice_no,
       vendor_invoice_date,
-      received_date,
       purchase_order_id,
       purchase_notes,
       submit_to_accounts,
+      submit_for_tally,
+      submit_for_approval,
       items,
     } = req.body;
 
-    if (!branch_id || !vendor_name || !vendor_invoice_no) {
+    if (!branch_id) {
       return res.status(400).json({
-        error: 'Receiving Branch, Vendor Name, and Vendor Invoice No (Batch No) are required.',
+        error: 'Receiving Branch is required.',
       });
     }
 
     const finErr = validateNonNegativeFinancials(req.body);
     if (finErr) return res.status(400).json({ error: finErr });
 
-    const { normalized, subtotalAmount, totalTaxAmount } = normalizeGrnItems(items, vendor_invoice_no);
+    const grnNumber = await generateGrnNumber();
+    const currentDate = new Date().toISOString().slice(0, 10);
+    const { normalized, subtotalAmount, totalTaxAmount } = normalizeGrnItems(items, vendor_invoice_no, grnNumber);
     if (normalized.length === 0) {
       return res.status(400).json({ error: 'At least one valid GRN line item is required.' });
     }
 
-    const grnNumber = await generateGrnNumber();
-    const initialStatus = submit_to_accounts ? 'Pending Accounts Approval' : 'Draft';
+    const shouldSubmit = Boolean(submit_for_approval || submit_for_tally || submit_to_accounts);
+    const initialStatus = shouldSubmit ? 'Pending Purchase Approval' : 'Draft';
     const createdBy = req.user?.id ? String(req.user.id) : null;
-    const createdByName = req.user?.fullName || req.user?.name || req.user?.email || 'Purchase Team';
+    const createdByName = req.user?.fullName || req.user?.name || req.user?.email || 'Warehouse Team';
 
     const { data: grn, error: grnErr } = await supabase
       .from('grns')
@@ -281,12 +300,14 @@ exports.create = async (req, res) => {
           grn_number: grnNumber,
           branch_id: Number(branch_id),
           vendor_id: vendor_id ? Number(vendor_id) : null,
-          vendor_name: String(vendor_name).trim(),
-          vendor_invoice_no: String(vendor_invoice_no).trim(),
+          vendor_name: vendor_name ? String(vendor_name).trim() : null,
+          vendor_invoice_no: vendor_invoice_no ? String(vendor_invoice_no).trim() : null,
           vendor_invoice_date: vendor_invoice_date || null,
-          received_date: received_date || new Date().toISOString().slice(0, 10),
+          received_date: currentDate,
           purchase_order_id: purchase_order_id ? Number(purchase_order_id) : null,
           status: initialStatus,
+          purchase_tallied: false,
+          purchase_bill_added: false,
           stock_posted: false,
           subtotal_amount: subtotalAmount,
           tax_amount: totalTaxAmount,
@@ -294,7 +315,7 @@ exports.create = async (req, res) => {
           purchase_notes: purchase_notes || null,
           created_by: createdBy,
           created_by_name: createdByName,
-          submitted_at: submit_to_accounts ? new Date().toISOString() : null,
+          submitted_at: shouldSubmit ? new Date().toISOString() : null,
         },
       ])
       .select()
@@ -377,7 +398,7 @@ exports.update = async (req, res) => {
 
     let updatedItems = null;
     if (Array.isArray(items)) {
-      const { normalized, subtotalAmount, totalTaxAmount } = normalizeGrnItems(items, effectiveInvoiceNo);
+      const { normalized, subtotalAmount, totalTaxAmount } = normalizeGrnItems(items, effectiveInvoiceNo, existing.grn_number);
       if (normalized.length === 0) {
         return res.status(400).json({ error: 'At least one valid GRN line item is required.' });
       }
@@ -429,10 +450,15 @@ exports.submit = async (req, res) => {
       return res.status(400).json({ error: 'GRN is already approved.' });
     }
 
+    const { data: curItems } = await supabase.from('grn_items').select('id').eq('grn_id', id);
+    if (!curItems || curItems.length === 0) {
+      return res.status(400).json({ error: 'Cannot submit an empty GRN.' });
+    }
+
     const { data, error } = await supabase
       .from('grns')
       .update({
-        status: 'Pending Accounts Approval',
+        status: 'Pending Purchase Approval',
         accounts_remarks: null,
         submitted_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
@@ -445,6 +471,98 @@ exports.submit = async (req, res) => {
     res.json(data);
   } catch (err) {
     console.error('[GRN] submit error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.purchaseTally = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { items: bodyItems, vendor_id, vendor_name, purchase_notes, purchase_order_id } = req.body || {};
+
+    const { data: existing, error: fetchErr } = await supabase.from('grns').select('*').eq('id', id).single();
+    if (fetchErr || !existing) return res.status(404).json({ error: 'GRN not found' });
+    if (existing.status === 'Approved' || existing.stock_posted) {
+      return res.status(400).json({ error: 'Approved GRNs cannot be modified.' });
+    }
+
+    const finErr = validateNonNegativeFinancials(req.body || {});
+    if (finErr) return res.status(400).json({ error: finErr });
+
+    const finalVendorName = vendor_name !== undefined ? String(vendor_name).trim() : existing.vendor_name;
+    if (!finalVendorName) {
+      return res.status(400).json({ error: 'Vendor Name is required before Purchase can approve this GRN.' });
+    }
+
+    let itemsToCheck = [];
+    let subtotalAmount = round2(existing.subtotal_amount);
+    let totalTaxAmount = round2(existing.tax_amount);
+
+    if (Array.isArray(bodyItems) && bodyItems.length > 0) {
+      const norm = normalizeGrnItems(bodyItems, existing.vendor_invoice_no, existing.grn_number);
+      if (norm.normalized.length === 0) {
+        return res.status(400).json({ error: 'At least one valid item is required.' });
+      }
+      if (norm.normalized.some((it) => !it.item_id)) {
+        return res.status(400).json({
+          error: 'Every line item must be matched to an internal catalog product before Purchase can approve the GRN.',
+        });
+      }
+      subtotalAmount = norm.subtotalAmount;
+      totalTaxAmount = norm.totalTaxAmount;
+      await supabase.from('grn_items').delete().eq('grn_id', id);
+      const { data: insItems, error: insErr } = await supabase
+        .from('grn_items')
+        .insert(norm.normalized.map((it) => ({ ...it, grn_id: Number(id) })))
+        .select();
+      if (insErr) throw insErr;
+      itemsToCheck = insItems || [];
+    } else {
+      const { data: curItems, error: curErr } = await supabase
+        .from('grn_items')
+        .select('*')
+        .eq('grn_id', id)
+        .order('id', { ascending: true });
+      if (curErr) throw curErr;
+      itemsToCheck = curItems || [];
+      if (itemsToCheck.length === 0 || itemsToCheck.some((it) => !it.item_id)) {
+        return res.status(400).json({
+          error: 'Every line item must be matched to an internal catalog product before Purchase can approve the GRN.',
+        });
+      }
+    }
+
+    const talliedBy = req.user?.id ? String(req.user.id) : null;
+    const talliedByName = req.user?.fullName || req.user?.full_name || req.user?.name || req.user?.email || 'Purchase Team';
+    const nowIso = new Date().toISOString();
+
+    const updatePayload = {
+      vendor_id: vendor_id !== undefined ? (vendor_id ? Number(vendor_id) : null) : existing.vendor_id,
+      vendor_name: finalVendorName,
+      status: 'GRN Approved',
+      purchase_tallied: true,
+      purchase_tallied_by: talliedBy,
+      purchase_tallied_by_name: talliedByName,
+      purchase_tallied_at: nowIso,
+      accounts_remarks: null,
+      subtotal_amount: subtotalAmount,
+      tax_amount: totalTaxAmount,
+      updated_at: nowIso,
+    };
+    if (purchase_notes !== undefined) updatePayload.purchase_notes = purchase_notes || null;
+    if (purchase_order_id !== undefined) updatePayload.purchase_order_id = purchase_order_id ? Number(purchase_order_id) : null;
+
+    const { data: updated, error: upErr } = await supabase
+      .from('grns')
+      .update(updatePayload)
+      .eq('id', id)
+      .select()
+      .single();
+    if (upErr) throw upErr;
+
+    res.json({ ...updated, items: itemsToCheck });
+  } catch (err) {
+    console.error('[GRN] purchaseTally error:', err.message);
     res.status(500).json({ error: err.message });
   }
 };
@@ -495,6 +613,9 @@ exports.approve = async (req, res) => {
     if (existing.status === 'Approved' || existing.stock_posted) {
       return res.status(400).json({ error: 'GRN has already been approved and posted to stock.' });
     }
+    if (existing.status !== 'GRN Approved' && !existing.purchase_tallied) {
+      return res.status(400).json({ error: 'Purchase Bill can only be added after GRN is approved by Purchase.' });
+    }
 
     const finErr = validateNonNegativeFinancials(req.body);
     if (finErr) return res.status(400).json({ error: finErr });
@@ -529,6 +650,11 @@ exports.approve = async (req, res) => {
         ? String(vendor_invoice_no).trim()
         : existing.vendor_invoice_no;
 
+    if (!effectiveInvoiceNo) {
+      await releaseClaim();
+      return res.status(400).json({ error: 'Vendor Bill / Invoice No is required to add a Purchase Bill.' });
+    }
+
     const freight = freight_charges !== undefined ? round2(parseFloat(freight_charges || 0)) : round2(existing.freight_charges);
     const other = other_charges !== undefined ? round2(parseFloat(other_charges || 0)) : round2(existing.other_charges);
 
@@ -537,7 +663,7 @@ exports.approve = async (req, res) => {
     let totalTaxAmount = round2(existing.tax_amount);
 
     if (Array.isArray(bodyItems) && bodyItems.length > 0) {
-      const norm = normalizeGrnItems(bodyItems, effectiveInvoiceNo);
+      const norm = normalizeGrnItems(bodyItems, effectiveInvoiceNo, existing.grn_number);
       if (norm.normalized.length === 0) {
         await releaseClaim();
         return res.status(400).json({ error: 'At least one valid GRN item is required for approval.' });
@@ -750,6 +876,12 @@ exports.approve = async (req, res) => {
         vendor_bill_amount: finalBillAmount,
         accounts_remarks: accounts_remarks !== undefined ? accounts_remarks || null : existing.accounts_remarks,
         status: 'Approved',
+        purchase_bill_added: true,
+        purchase_bill_no: effectiveInvoiceNo,
+        purchase_bill_date: vendor_invoice_date !== undefined ? vendor_invoice_date || null : existing.vendor_invoice_date,
+        purchase_bill_added_by: approvedBy,
+        purchase_bill_added_by_name: approvedByName,
+        purchase_bill_added_at: new Date().toISOString(),
         stock_posted: true,
         approved_by: approvedBy,
         approved_by_name: approvedByName,

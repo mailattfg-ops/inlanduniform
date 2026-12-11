@@ -22,6 +22,7 @@ const allowAccounts = checkPermission([
 
 // Branch lump/packet/roll stock batches
 router.get('/branch-batches', grnController.listBranchBatches);
+router.get('/next-number', grnController.getNextNumber);
 
 // GRN CRUD & workflow
 router.get('/', grnController.list);
@@ -29,6 +30,8 @@ router.get('/:id', grnController.getDetails);
 router.post('/', allowPurchase, grnController.create);
 router.put('/:id', grnController.update);
 router.post('/:id/submit', allowPurchase, grnController.submit);
+router.post('/:id/purchase-tally', allowPurchase, grnController.purchaseTally);
+router.post('/:id/purchase-approve', allowPurchase, grnController.purchaseTally);
 router.post('/:id/reject', allowAccounts, grnController.reject);
 router.post('/:id/approve', allowAccounts, grnController.approve);
 

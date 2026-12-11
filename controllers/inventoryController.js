@@ -2249,7 +2249,36 @@ exports.purchaseOrders = {
 // PRD M7.6 & M12.5: Barcode & Item Code Real-Time Lookup for Counter Sales & Invoicing
 exports.lookupItem = async (req, res) => {
   try {
-    const { code, branch_id } = req.query;
+    const { code, branch_id, type, id } = req.query;
+
+    // 0A. Direct Display QR Code lookup (?type=fabric|readymade|accessory|trim&id=...)
+    if (type && id) {
+      const cleanType = String(type).toLowerCase();
+      if (cleanType === "fabric") {
+        const { data: fab } = await supabase.from("fabrics").select("*").eq("id", id).maybeSingle();
+        if (fab) {
+          const { data: bInv } = await supabase.from("branch_inventory").select("branch_id, quantity, branches:branches(name, code)").eq("item_type", "fabric").eq("item_id", String(fab.id));
+          return res.json({ found: true, scan_kind: "display_qr", item_type: "fabric", item: fab, branch_stock: bInv || [] });
+        }
+      } else if (cleanType === "trim") {
+        const { data: trm } = await supabase.from("trims").select("*, category:trim_categories(name)").eq("id", id).maybeSingle();
+        if (trm) {
+          const { data: bInv } = await supabase.from("branch_inventory").select("branch_id, quantity, branches:branches(name, code)").eq("item_type", "trim").eq("item_id", String(trm.id));
+          return res.json({ found: true, scan_kind: "display_qr", item_type: "trim", item: trm, branch_stock: bInv || [] });
+        }
+      } else if (cleanType === "readymade" || cleanType === "accessory" || cleanType === "product") {
+        const { data: prod } = await supabase.from("products").select("*").eq("id", id).maybeSingle();
+        if (prod) {
+          const [{ data: pStocks }, { data: bInv }] = await Promise.all([
+            supabase.from("product_stocks").select("*").eq("product_id", prod.id),
+            supabase.from("branch_inventory").select("branch_id, size, quantity, branches:branches(name, code)").in("item_type", ["product", "accessory"]).eq("item_id", String(prod.id)),
+          ]);
+          return res.json({ found: true, scan_kind: "display_qr", item_type: cleanType, item: prod, stocks: pStocks || [], branch_stock: bInv || [] });
+        }
+      }
+      return res.json({ found: false });
+    }
+
     if (!code) {
       return res
         .status(400)
@@ -2257,6 +2286,30 @@ exports.lookupItem = async (req, res) => {
     }
 
     const cleanCode = code.trim();
+
+    // 0B. Search in branch_stock_batches (Warehouse 1D Stock Barcode: unit_batch_code or lump_no)
+    let batchQuery = supabase
+      .from("branch_stock_batches")
+      .select("*, branches(id, code, name), grns(grn_number, vendor_name, vendor_invoice_no)")
+      .or(`unit_batch_code.ilike.${cleanCode},lump_no.ilike.${cleanCode}`);
+    if (branch_id) batchQuery = batchQuery.eq("branch_id", Number(branch_id));
+    const { data: batchHits } = await batchQuery.limit(1);
+    if (batchHits && batchHits.length > 0) {
+      const b = batchHits[0];
+      return res.json({
+        found: true,
+        scan_kind: "stock_barcode",
+        source: "branch_stock_batches",
+        batch: b,
+        item_description: b.item_name,
+        design_number: b.item_code || b.batch_no,
+        barcode: b.unit_batch_code,
+        available_stock: parseFloat(b.remaining_qty || 0),
+        unit: b.uom || "units",
+        unit_price: parseFloat(b.unit_price || 0),
+        tax_rate: 5,
+      });
+    }
 
     // 1. Search in branch_inventory first (check item_code or item_name)
     let branchQuery = supabase

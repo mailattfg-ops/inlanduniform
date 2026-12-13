@@ -3454,7 +3454,7 @@ exports.getSharePDF = async (req, res) => {
                     <td style="padding: 4px 0; text-align: right;" class="font-mono text-gray-800 font-black">₹ ${subtotal.toFixed(2)}</td>
                   </tr>
                   <tr style="border-bottom: 1px solid #f3f4f6;">
-                    <td style="padding: 4px 0 8px 0; text-align: left;">GST Tax (${gstRate}%):</td>
+                    <td style="padding: 4px 0 8px 0; text-align: left;">GST Tax (${subtotal > 0 ? `${Math.round((gstValue / subtotal) * 1000) / 10}%` : `${gstRate}%`}):</td>
                     <td style="padding: 4px 0 8px 0; text-align: right;" class="font-mono text-red-500 font-black">₹ ${gstValue.toFixed(2)}</td>
                   </tr>
                   <tr>

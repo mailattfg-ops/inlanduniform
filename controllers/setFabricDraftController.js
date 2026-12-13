@@ -80,7 +80,7 @@ exports.listDrafts = async (req, res) => {
       .select(
         `
         *,
-        fabrics (id, name, code, brand_name, shade, width, hsn_code, unit_price),
+        fabrics (id, name, code, brand_name, brand_type, garment_category, shade, width, hsn_code, unit_price, latest_sam),
         quotations (id, quotation_no, status)
       `
       )
@@ -145,7 +145,7 @@ exports.createDraft = async (req, res) => {
       .select(
         `
         *,
-        fabrics (id, name, code, brand_name, shade, width, hsn_code, unit_price),
+        fabrics (id, name, code, brand_name, brand_type, garment_category, shade, width, hsn_code, unit_price, latest_sam),
         quotations (id, quotation_no, status)
       `
       )
@@ -222,7 +222,7 @@ exports.updateDraft = async (req, res) => {
       .select(
         `
         *,
-        fabrics (id, name, code, brand_name, shade, width, hsn_code, unit_price),
+        fabrics (id, name, code, brand_name, brand_type, garment_category, shade, width, hsn_code, unit_price, latest_sam),
         quotations (id, quotation_no, status)
       `
       )

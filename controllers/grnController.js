@@ -762,6 +762,7 @@ exports.approve = async (req, res) => {
       if (r && r.error) throw new Error(`${what}: ${r.error.message}`);
       return r ? r.data : null;
     };
+    const fabricSamUpdates = [];
     for (const item of itemsToPost) {
       const addQty = round3(parseFloat(item.total_qty || 0));
       if (addQty <= 0) continue;
@@ -839,10 +840,27 @@ exports.approve = async (req, res) => {
           `${table} lookup`
         );
         if (row) {
+          const updateData = {
+            quantity: round3(parseFloat(row.quantity || 0) + addQty),
+            updated_at: new Date().toISOString(),
+          };
+          if (item.item_type === 'fabric') {
+            const invoiceRate = parseFloat(item.unit_price || 0);
+            if (invoiceRate > 0) {
+              const computedSam = round3(invoiceRate / 4 / 3 / 2);
+              updateData.latest_sam = computedSam;
+              fabricSamUpdates.push({
+                fabric_id: row.id,
+                item_name: item.item_name,
+                unit_price: invoiceRate,
+                latest_sam: computedSam,
+              });
+            }
+          }
           must(
             await supabase
               .from(table)
-              .update({ quantity: round3(parseFloat(row.quantity || 0) + addQty), updated_at: new Date().toISOString() })
+              .update(updateData)
               .eq('id', row.id),
             `${table} stock update`
           );
@@ -910,6 +928,7 @@ exports.approve = async (req, res) => {
             batches_created: batchRows.length,
             vendor_bill_amount: finalBillAmount,
             approved_by_name: approvedByName,
+            ...(fabricSamUpdates.length > 0 ? { fabric_sam_updates: fabricSamUpdates } : {}),
           },
         },
       ]);

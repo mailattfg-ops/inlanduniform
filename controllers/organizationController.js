@@ -988,10 +988,17 @@ exports.getOrganizationDetails = async (req, res) => {
       }
     }
 
-    const enrichedDepartments = (departments || []).map((d) => ({
-      ...d,
-      division: d.section,
-    }));
+    const enrichedDepartments = (departments || [])
+      .map((d) => ({
+        ...d,
+        division: d.section,
+      }))
+      .sort((a, b) => {
+        const sa = Number(a.sort_order ?? 0);
+        const sb = Number(b.sort_order ?? 0);
+        if (sa !== sb) return sa - sb;
+        return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+      });
 
     // 2. Get Members and Measurement Status
     const { data: members } = await supabase

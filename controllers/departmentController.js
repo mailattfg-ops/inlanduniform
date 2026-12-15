@@ -7,37 +7,45 @@ exports.getDepartments = async (req, res) => {
   const user = req.user;
 
   try {
-    let query = supabase
-      .from("departments")
-      .select("*, organizations(name)")
-      .order("created_at", { ascending: false });
+    const buildBaseQuery = (withSortOrder) => {
+      let q = supabase.from("departments").select("*, organizations(name)");
+      if (withSortOrder) q = q.order("sort_order", { ascending: true });
+      q = q.order("created_at", { ascending: true });
 
-    // Strict Enforcement logic
-    const role = (user.role || "").toLowerCase();
-    const userOrgId = user.organizationId || user.schoolId;
-    if (
-      role === "school" ||
-      role === "organization" ||
-      role === "organisation" ||
-      role === "entity" ||
-      role === "student" ||
-      role === "member" ||
-      userOrgId
-    ) {
-      if (!userOrgId) {
-        return res
-          .status(403)
-          .json({
-            error:
-              "Your account is not correctly linked to an organization record.",
-          });
+      const role = (user.role || "").toLowerCase();
+      const userOrgId = user.organizationId || user.schoolId;
+      if (
+        role === "school" ||
+        role === "organization" ||
+        role === "organisation" ||
+        role === "entity" ||
+        role === "student" ||
+        role === "member" ||
+        userOrgId
+      ) {
+        if (!userOrgId) return { forbidden: true };
+        q = q.eq("organization_id", userOrgId);
+      } else if (orgId) {
+        q = q.eq("organization_id", orgId);
       }
-      query = query.eq("organization_id", userOrgId);
-    } else if (orgId) {
-      query = query.eq("organization_id", orgId);
-    }
+      return { query: q, userOrgId };
+    };
 
-    let { data, error } = await query;
+    const firstAttempt = buildBaseQuery(true);
+    if (firstAttempt.forbidden) {
+      return res.status(403).json({
+        error: "Your account is not correctly linked to an organization record.",
+      });
+    }
+    const userOrgId = firstAttempt.userOrgId;
+
+    let { data, error } = await firstAttempt.query;
+    if (error && (error.code === '42703' || String(error.message || '').includes('sort_order'))) {
+      const fallbackAttempt = buildBaseQuery(false);
+      const retry = await fallbackAttempt.query;
+      data = retry.data;
+      error = retry.error;
+    }
     if (error) {
       console.error('❌ [DATABASE ERROR] Table "departments" query failed:');
       console.error('  Code:', error.code, '| Message:', error.message);
@@ -103,10 +111,29 @@ exports.getDepartments = async (req, res) => {
   }
 };
 
+function sanitizeExpectedCounts(rawCount, rawGenderCounts) {
+  const genderMap = {};
+  let genderSum = 0;
+  if (rawGenderCounts && typeof rawGenderCounts === "object" && !Array.isArray(rawGenderCounts)) {
+    for (const [k, v] of Object.entries(rawGenderCounts)) {
+      const key = String(k || "").trim();
+      const num = Math.max(0, parseInt(v, 10) || 0);
+      if (key && num > 0) {
+        genderMap[key] = num;
+        genderSum += num;
+      }
+    }
+  }
+  const explicitCount = Math.max(0, parseInt(rawCount, 10) || 0);
+  const expected_count = genderSum > 0 ? genderSum : explicitCount;
+  return { expected_count, expected_gender_counts: genderMap };
+}
+
 exports.createDepartment = async (req, res) => {
-  const { orgId, name, division, grade, migration } = req.body;
+  const { orgId, name, division, grade, migration, expected_count, expected_gender_counts } = req.body;
+  const counts = sanitizeExpectedCounts(expected_count, expected_gender_counts);
   try {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from("departments")
       .insert([
         {
@@ -114,10 +141,29 @@ exports.createDepartment = async (req, res) => {
           name,
           section: division,
           grade: grade || null,
+          expected_count: counts.expected_count,
+          expected_gender_counts: counts.expected_gender_counts,
         },
       ])
       .select()
       .single();
+
+    if (error && (error.code === "42703" || String(error.message || "").includes("expected_"))) {
+      const fallback = await supabase
+        .from("departments")
+        .insert([
+          {
+            organization_id: orgId,
+            name,
+            section: division,
+            grade: grade || null,
+          },
+        ])
+        .select()
+        .single();
+      data = fallback.data;
+      error = fallback.error;
+    }
 
     if (error) throw error;
 
@@ -184,19 +230,44 @@ exports.createDepartment = async (req, res) => {
 
 exports.updateDepartment = async (req, res) => {
   const { id } = req.params;
-  const { orgId, name, division, grade } = req.body;
+  const { orgId, name, division, grade, expected_count, expected_gender_counts } = req.body;
+  const hasCountFields = expected_count !== undefined || expected_gender_counts !== undefined;
+  const counts = sanitizeExpectedCounts(expected_count, expected_gender_counts);
   try {
-    const { data, error } = await supabase
+    const updatePayload = {
+      organization_id: orgId,
+      name,
+      section: division,
+      grade: grade || null,
+      ...(hasCountFields
+        ? {
+            expected_count: counts.expected_count,
+            expected_gender_counts: counts.expected_gender_counts,
+          }
+        : {}),
+    };
+    let { data, error } = await supabase
       .from("departments")
-      .update({
-        organization_id: orgId,
-        name,
-        section: division,
-        grade: grade || null,
-      })
+      .update(updatePayload)
       .eq("id", id)
       .select()
       .single();
+
+    if (error && (error.code === "42703" || String(error.message || "").includes("expected_"))) {
+      const fallback = await supabase
+        .from("departments")
+        .update({
+          organization_id: orgId,
+          name,
+          section: division,
+          grade: grade || null,
+        })
+        .eq("id", id)
+        .select()
+        .single();
+      data = fallback.data;
+      error = fallback.error;
+    }
 
     if (error) throw error;
     res.json({
@@ -214,6 +285,25 @@ exports.deleteDepartment = async (req, res) => {
     const { error } = await supabase.from("departments").delete().eq("id", id);
 
     if (error) throw error;
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.reorderDepartments = async (req, res) => {
+  try {
+    const { organization_id, ordered_ids } = req.body || {};
+    if (!Array.isArray(ordered_ids) || ordered_ids.length === 0) {
+      return res.status(400).json({ error: "ordered_ids array is required." });
+    }
+    for (let idx = 0; idx < ordered_ids.length; idx++) {
+      const deptId = ordered_ids[idx];
+      let q = supabase.from("departments").update({ sort_order: idx }).eq("id", deptId);
+      if (organization_id) q = q.eq("organization_id", organization_id);
+      const { error } = await q;
+      if (error) throw error;
+    }
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });

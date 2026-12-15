@@ -21,6 +21,17 @@ router.post(
   departmentController.createDepartment,
 );
 router.put(
+  "/reorder",
+  checkPermission([
+    "manage_classes",
+    "school",
+    "manage_schools",
+    "manage_departments",
+    "manage_system",
+  ]),
+  departmentController.reorderDepartments,
+);
+router.put(
   "/:id",
   checkPermission([
     "manage_classes",

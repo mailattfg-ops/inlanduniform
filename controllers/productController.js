@@ -1,4 +1,5 @@
 const supabase = require('../config/supabase');
+const { isHqOrAdminUser, applyBranchPricingToRecord } = require('../utils/branchAccess');
 const { columnsExcept, omitKeys, isColumnError } = require('../utils/columnsExcept');
 
 const parseMaterialsMetadata = (rawText) => {
@@ -467,8 +468,13 @@ exports.listProducts = async (req, res) => {
             };
         });
 
+        const isHq = await isHqOrAdminUser(req.user);
+        const pricedFormatted = (formatted || []).map((item) =>
+            applyBranchPricingToRecord(item, isHq, ['selling_price', 'base_price', 'cost_price', 'unit_price', 'price'])
+        );
+
         // Live data directly from database! If table is blank, returns []
-        res.json(formatted || []);
+        res.json(pricedFormatted);
     } catch (err) {
         console.error('❌ [DATABASE ERROR] listProducts caught exception:', err.message);
         res.status(500).json({ error: err.message });

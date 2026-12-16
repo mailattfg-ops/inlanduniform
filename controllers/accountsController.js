@@ -1,5 +1,6 @@
 const supabase = require('../config/supabase');
 const { postJournalEntry } = require('../services/accountingService');
+const { resolveEffectiveBranchId } = require('../utils/branchAccess');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -9,6 +10,31 @@ async function fetchHeadsAndLines({ branch_id, from_date, to_date } = {}) {
     .select('*')
     .order('code', { ascending: true });
   if (hErr) throw hErr;
+
+  let resolvedHeads = heads || [];
+
+  // Scope opening balances per branch when a specific branch_id is active
+  if (branch_id && branch_id !== 'all' && branch_id !== 'ALL') {
+    try {
+      const { data: branchBals, error: bErr } = await supabase
+        .from('account_head_branch_balances')
+        .select('account_head_id, opening_balance, opening_balance_type')
+        .eq('branch_id', Number(branch_id));
+      if (!bErr && Array.isArray(branchBals)) {
+        const balMap = new Map(branchBals.map((b) => [b.account_head_id, b]));
+        resolvedHeads = resolvedHeads.map((h) => {
+          const b = balMap.get(h.id);
+          return {
+            ...h,
+            opening_balance: b ? Number(b.opening_balance || 0) : 0,
+            opening_balance_type: b ? b.opening_balance_type : h.normal_balance,
+          };
+        });
+      }
+    } catch (_) {
+      // ignore if account_head_branch_balances table not migrated yet
+    }
+  }
 
   let jQuery = supabase
     .from('journal_entry_lines')
@@ -23,7 +49,7 @@ async function fetchHeadsAndLines({ branch_id, from_date, to_date } = {}) {
   const { data: lines, error: lErr } = await jQuery;
   if (lErr) throw lErr;
 
-  return { heads: heads || [], lines: lines || [] };
+  return { heads: resolvedHeads, lines: lines || [] };
 }
 
 function computeHeadBalances(heads, lines, includeOpening = true) {
@@ -71,8 +97,9 @@ function computeHeadBalances(heads, lines, includeOpening = true) {
 
 exports.listHeads = async (req, res) => {
   try {
-    const { branch_id, to_date } = req.query;
-    const { heads, lines } = await fetchHeadsAndLines({ branch_id, to_date });
+    const { to_date } = req.query;
+    const { branchId } = await resolveEffectiveBranchId(req, req.query.branch_id);
+    const { heads, lines } = await fetchHeadsAndLines({ branch_id: branchId, to_date });
     const enriched = computeHeadBalances(heads, lines, true);
     res.json(enriched);
   } catch (err) {
@@ -218,7 +245,8 @@ exports.deleteHead = async (req, res) => {
 exports.getHeadLedger = async (req, res) => {
   try {
     const { id } = req.params;
-    const { branch_id, from_date, to_date } = req.query;
+    const { from_date, to_date } = req.query;
+    const { branchId } = await resolveEffectiveBranchId(req, req.query.branch_id);
 
     const { data: head, error: hErr } = await supabase
       .from('account_heads')
@@ -227,14 +255,29 @@ exports.getHeadLedger = async (req, res) => {
       .single();
     if (hErr || !head) return res.status(404).json({ error: 'Account head not found.' });
 
+    let effectiveOpeningBal = Number(head.opening_balance || 0);
+    let effectiveOpeningType = head.opening_balance_type;
+    if (branchId) {
+      try {
+        const { data: bBal } = await supabase
+          .from('account_head_branch_balances')
+          .select('opening_balance, opening_balance_type')
+          .eq('account_head_id', head.id)
+          .eq('branch_id', branchId)
+          .maybeSingle();
+        effectiveOpeningBal = bBal ? Number(bBal.opening_balance || 0) : 0;
+        effectiveOpeningType = bBal ? bBal.opening_balance_type : head.normal_balance;
+      } catch (_) {}
+    }
+
     let q = supabase
       .from('journal_entry_lines')
       .select('*, journal_entries!inner(id, journal_no, date, title, reference_no, source_type, branch_id, notes)')
       .or(`account_head_id.eq.${head.id},account.ilike.${head.name}`)
       .order('id', { ascending: true });
 
-    if (branch_id && branch_id !== 'all' && branch_id !== 'ALL') {
-      q = q.eq('journal_entries.branch_id', Number(branch_id));
+    if (branchId) {
+      q = q.eq('journal_entries.branch_id', Number(branchId));
     }
     if (from_date) q = q.gte('journal_entries.date', from_date);
     if (to_date) q = q.lte('journal_entries.date', to_date);
@@ -242,8 +285,8 @@ exports.getHeadLedger = async (req, res) => {
     const { data: lines, error: lErr } = await q;
     if (lErr) throw lErr;
 
-    let running = Number(head.opening_balance || 0);
-    if (head.opening_balance_type !== head.normal_balance) {
+    let running = effectiveOpeningBal;
+    if (effectiveOpeningType !== head.normal_balance) {
       running = -running;
     }
 
@@ -284,7 +327,8 @@ exports.getHeadLedger = async (req, res) => {
 
 exports.listJournals = async (req, res) => {
   try {
-    const { branch_id, source_type, from_date, to_date } = req.query;
+    const { source_type, from_date, to_date } = req.query;
+    const { branchId } = await resolveEffectiveBranchId(req, req.query.branch_id);
     let q = supabase
       .from('journal_entries')
       .select('*, branches(id, code, name), journal_entry_lines(*)')
@@ -292,7 +336,7 @@ exports.listJournals = async (req, res) => {
       .order('id', { ascending: false })
       .limit(200);
 
-    if (branch_id && branch_id !== 'all' && branch_id !== 'ALL') q = q.eq('branch_id', Number(branch_id));
+    if (branchId) q = q.eq('branch_id', Number(branchId));
     if (source_type && source_type !== 'ALL') q = q.eq('source_type', source_type);
     if (from_date) q = q.gte('date', from_date);
     if (to_date) q = q.lte('date', to_date);
@@ -311,9 +355,10 @@ exports.createManualJournal = async (req, res) => {
     if (!String(title || '').trim()) {
       return res.status(400).json({ error: 'Journal title is required.' });
     }
+    const { branchId } = await resolveEffectiveBranchId(req, branch_id);
     const created = await postJournalEntry({
       organization_id: organization_id || null,
-      branch_id: branch_id || null,
+      branch_id: branchId || branch_id || req.user?.branchId || null,
       date,
       title: String(title).trim(),
       reference_no: reference_no || null,
@@ -331,8 +376,9 @@ exports.createManualJournal = async (req, res) => {
 
 exports.getProfitAndLoss = async (req, res) => {
   try {
-    const { branch_id, from_date, to_date } = req.query;
-    const { heads, lines } = await fetchHeadsAndLines({ branch_id, from_date, to_date });
+    const { from_date, to_date } = req.query;
+    const { branchId } = await resolveEffectiveBranchId(req, req.query.branch_id);
+    const { heads, lines } = await fetchHeadsAndLines({ branch_id: branchId, from_date, to_date });
     const withBal = computeHeadBalances(heads, lines, false);
 
     const plHeads = withBal.filter((h) => h.statement_type === 'PL');
@@ -371,8 +417,9 @@ exports.getProfitAndLoss = async (req, res) => {
 
 exports.getBalanceSheet = async (req, res) => {
   try {
-    const { branch_id, to_date } = req.query;
-    const { heads, lines } = await fetchHeadsAndLines({ branch_id, to_date });
+    const { to_date } = req.query;
+    const { branchId } = await resolveEffectiveBranchId(req, req.query.branch_id);
+    const { heads, lines } = await fetchHeadsAndLines({ branch_id: branchId, to_date });
     const withBal = computeHeadBalances(heads, lines, true);
 
     const plHeads = computeHeadBalances(heads, lines, false).filter((h) => h.statement_type === 'PL');
@@ -430,8 +477,9 @@ exports.getBalanceSheet = async (req, res) => {
 
 exports.getTrialBalance = async (req, res) => {
   try {
-    const { branch_id, from_date, to_date } = req.query;
-    const { heads, lines } = await fetchHeadsAndLines({ branch_id, from_date, to_date });
+    const { from_date, to_date } = req.query;
+    const { branchId } = await resolveEffectiveBranchId(req, req.query.branch_id);
+    const { heads, lines } = await fetchHeadsAndLines({ branch_id: branchId, from_date, to_date });
     const withBal = computeHeadBalances(heads, lines, true);
 
     const rows = withBal

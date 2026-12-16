@@ -183,12 +183,14 @@ exports.createInvoice = async (req, res) => {
             dueDateStr = formatDateOnly(dueDateObj);
         }
 
-        // Generate Invoice Number: INV-IU[Branch NO]-[FY]/[MM][seq]
+        const isProforma = sale_type === 'proforma' || req.body.document_type === 'proforma';
+
+        // Generate Invoice Number: INV-IU[Branch NO]-[FY]/[MM][seq] or PR-IU[Branch NO]-[FY]/[MM][seq]
         const targetBranch = branch_id || req.user?.branchId || 1;
         const invoice_no = req.body.invoice_number && String(req.body.invoice_number).trim()
             ? String(req.body.invoice_number).trim()
             : await generateNextDocumentNumber(supabase, {
-                prefix: 'INV',
+                prefix: isProforma ? 'PR' : 'INV',
                 table: 'invoices',
                 column: 'invoice_number',
                 branch: targetBranch,
@@ -208,14 +210,18 @@ exports.createInvoice = async (req, res) => {
 
             if (!is_tax_inclusive) {
                 totalTax += lineTotal * (taxRate / 100);
+            } else if (taxRate > 0) {
+                totalTax += lineTotal - (lineTotal / (1 + taxRate / 100));
             }
         });
 
         const totalAmount = is_tax_inclusive ? subtotal : subtotal + totalTax;
 
-        const effectiveSaleType = sale_type || (order_id ? 'bulk' : 'retail');
-        const effectivePaymentStatus = payment_status || (effectiveSaleType === 'retail' ? 'Fully Paid' : 'Unpaid');
-        const effectivePaidAmount = effectivePaymentStatus === 'Fully Paid'
+        const effectiveSaleType = isProforma ? 'proforma' : (sale_type || (order_id ? 'bulk' : 'retail'));
+        const effectivePaymentStatus = isProforma
+            ? (payment_status || 'Proforma')
+            : (payment_status || (effectiveSaleType === 'retail' ? 'Fully Paid' : 'Unpaid'));
+        const effectivePaidAmount = (!isProforma && effectivePaymentStatus === 'Fully Paid')
             ? totalAmount
             : parseFloat(paid_amount || 0);
 
@@ -225,13 +231,17 @@ exports.createInvoice = async (req, res) => {
             order_id: order_id || null,
             organization_id: organization_id || null,
             branch_id: branch_id || null,
+            customer_name: customer_name || null,
             sale_type: effectiveSaleType,
             status: effectivePaymentStatus || 'Unpaid',
+            subtotal,
             tax_amount: totalTax,
             total_amount: totalAmount,
+            is_tax_inclusive: is_tax_inclusive !== undefined ? is_tax_inclusive : false,
             credit_period_days: effectiveCreditPeriod,
             invoice_date: invDateStr,
             due_date: dueDateStr,
+            notes: notes || null,
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
         };
@@ -286,6 +296,7 @@ exports.createInvoice = async (req, res) => {
                 description: desc,
                 quantity: qty,
                 unit_price: price,
+                tax_rate: parseFloat(it.tax_rate || 0),
                 total_price: lineTotal
             };
         });
@@ -343,7 +354,7 @@ exports.createInvoice = async (req, res) => {
             await supabase.from('record_activity_logs').insert([{
                 entity_type: 'Invoice',
                 entity_id: invoice.id,
-                action: 'INVOICE_CREATED',
+                action: isProforma ? 'PROFORMA_CREATED' : 'INVOICE_CREATED',
                 performed_by: req.user?.id && /^\d+$/.test(String(req.user.id)) ? parseInt(req.user.id, 10) : null,
                 details: {
                     invoice_no: invoice.invoice_number || invoice_no,
@@ -757,12 +768,17 @@ exports.listInvoices = async (req, res) => {
 exports.updateInvoice = async (req, res) => {
     try {
         const userRole = (req.user?.role || '').toLowerCase();
-        if (!['branch manager', 'admin', 'corporate'].includes(userRole)) {
+        const { id } = req.params;
+        const { notes, payment_status, status, paid_amount, credit_period_days, due_date, organization_id, customer_name } = req.body;
+
+        const isLinkingCustomerOnly = organization_id !== undefined && status === undefined && payment_status === undefined && credit_period_days === undefined && due_date === undefined;
+        const allowedRoles = isLinkingCustomerOnly
+            ? ['branch manager', 'admin', 'corporate', 'accounts', 'sales']
+            : ['branch manager', 'admin', 'corporate'];
+
+        if (!allowedRoles.includes(userRole)) {
             return res.status(403).json({ error: 'Invoice editing is strictly restricted to Branch Managers.' });
         }
-
-        const { id } = req.params;
-        const { notes, payment_status, status, paid_amount, credit_period_days, due_date } = req.body;
 
         const updateObj = {
             updated_at: new Date().toISOString()
@@ -771,6 +787,9 @@ exports.updateInvoice = async (req, res) => {
         else if (payment_status !== undefined) updateObj.status = payment_status;
         if (credit_period_days !== undefined) updateObj.credit_period_days = credit_period_days;
         if (due_date !== undefined) updateObj.due_date = due_date;
+        if (organization_id !== undefined) updateObj.organization_id = organization_id;
+        if (customer_name !== undefined) updateObj.customer_name = customer_name;
+        if (notes !== undefined) updateObj.notes = notes;
 
         const { data, error } = await supabase
             .from('invoices')
@@ -935,4 +954,122 @@ exports.getInvoiceById = async (req, res) => {
 exports.calculateDueInfo = calculateDueInfo;
 exports.parseToMidnight = parseToMidnight;
 exports.formatDateOnly = formatDateOnly;
+
+// 7. Convert Manual Proforma Invoice -> Tax Invoice
+exports.convertProformaToTaxInvoice = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { data: proforma, error: fetchErr } = await supabase
+            .from('invoices')
+            .select('*, invoice_items(*), organizations(*)')
+            .eq('id', id)
+            .single();
+
+        if (fetchErr || !proforma) {
+            return res.status(404).json({ error: 'Proforma invoice not found.' });
+        }
+        if (proforma.sale_type !== 'proforma') {
+            return res.status(400).json({ error: 'Only proforma invoices can be converted to a tax invoice.' });
+        }
+        if ((proforma.status || '').toLowerCase() === 'converted') {
+            return res.status(400).json({ error: 'This proforma invoice has already been converted.' });
+        }
+
+        const invDateStr = formatDateOnly(new Date());
+        const creditDays = parseInt(proforma.credit_period_days || 30, 10);
+        const dueDateObj = new Date((parseToMidnight(invDateStr) || new Date()).getTime() + creditDays * 24 * 60 * 60 * 1000);
+        const dueDateStr = formatDateOnly(dueDateObj);
+        const targetBranch = proforma.branch_id || req.user?.branchId || 1;
+
+        const taxInvoiceNo = await generateNextDocumentNumber(supabase, {
+            prefix: 'INV',
+            table: 'invoices',
+            column: 'invoice_number',
+            branch: targetBranch,
+            date: invDateStr
+        });
+
+        let taxPayload = {
+            invoice_number: taxInvoiceNo,
+            organization_id: proforma.organization_id || null,
+            branch_id: targetBranch,
+            customer_name: proforma.organizations?.name || proforma.customer_name || 'Walk-in Customer',
+            sale_type: proforma.organization_id ? 'bulk' : 'retail',
+            status: 'Unpaid',
+            subtotal: proforma.subtotal,
+            tax_amount: proforma.tax_amount || 0,
+            total_amount: proforma.total_amount || 0,
+            is_tax_inclusive: proforma.is_tax_inclusive || false,
+            credit_period_days: creditDays,
+            invoice_date: invDateStr,
+            due_date: dueDateStr,
+            notes: proforma.notes ? `Converted from ${proforma.invoice_number}. ${proforma.notes}` : `Converted from ${proforma.invoice_number}`,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+        };
+
+        let createdInv = null;
+        let createErr = null;
+        for (let attempt = 0; attempt < 10; attempt++) {
+            const { data, error } = await supabase.from('invoices').insert([taxPayload]).select().single();
+            if (!error) {
+                createdInv = data;
+                createErr = null;
+                break;
+            }
+            createErr = error;
+            const errLower = (error.message || '').toLowerCase();
+            let pruned = false;
+            for (const col of Object.keys(taxPayload)) {
+                if (errLower.includes(col.toLowerCase())) {
+                    delete taxPayload[col];
+                    pruned = true;
+                    break;
+                }
+            }
+            if (!pruned) break;
+        }
+        if (createErr) throw createErr;
+
+        const srcItems = Array.isArray(proforma.invoice_items) ? proforma.invoice_items : [];
+        if (srcItems.length > 0) {
+            let itemRows = srcItems.map(it => ({
+                invoice_id: createdInv.id,
+                description: it.description || 'Item',
+                quantity: parseInt(it.quantity || 1, 10),
+                unit_price: parseFloat(it.unit_price || 0),
+                tax_rate: parseFloat(it.tax_rate || 0),
+                total_price: parseFloat(it.total_price || 0)
+            }));
+            for (let attempt = 0; attempt < 5; attempt++) {
+                const { error } = await supabase.from('invoice_items').insert(itemRows);
+                if (!error) break;
+                const errLower = (error.message || '').toLowerCase();
+                let pruned = false;
+                for (const col of Object.keys(itemRows[0])) {
+                    if (errLower.includes(col.toLowerCase())) {
+                        itemRows.forEach(r => delete r[col]);
+                        pruned = true;
+                        break;
+                    }
+                }
+                if (!pruned) break;
+            }
+        }
+
+        await supabase
+            .from('invoices')
+            .update({ status: 'Converted', updated_at: new Date().toISOString() })
+            .eq('id', proforma.id);
+
+        res.status(201).json({
+            ...createdInv,
+            invoice_no: createdInv.invoice_number,
+            customer_name: proforma.organizations?.name || proforma.customer_name || 'Walk-in Customer',
+            converted_from_proforma_id: proforma.id
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
 

@@ -3030,18 +3030,35 @@ exports.getSharePDF = async (req, res) => {
         console.warn("[Share PDF] Failed to load company settings:", e.message);
       }
 
-      // 4. Fetch fabrics
+      // 4. Fetch fabrics (full details for clean display)
       let fabricsList = [];
       try {
         const { data: fabrics } = await supabase
           .from("fabrics")
-          .select("id, brand_name");
+          .select("*");
         if (fabrics) {
           fabricsList = fabrics;
         }
       } catch (e) {
         console.warn("[Share PDF] Failed to load fabrics:", e.message);
       }
+
+      const formatPdfFabricName = (fabric) => {
+        if (!fabric) return "Custom Fabric";
+        const parts = [
+          fabric.brand_name,
+          fabric.name || fabric.fabric_name || fabric.article_code,
+          fabric.colour || fabric.shade,
+          fabric.width ? `(${fabric.width})` : "",
+        ].filter(Boolean);
+        return parts.length > 0 ? parts.join(" ") : "Custom Fabric";
+      };
+
+      const fmtINR = (val) =>
+        Number(val || 0).toLocaleString("en-IN", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
 
       // Compute pricing strictly from live quotation data
       const subtotal = quote.metrics_summary?.pre_tax_subtotal != null
@@ -3215,7 +3232,7 @@ exports.getSharePDF = async (req, res) => {
           Object.entries(groups).forEach(([cleanDeptName, groupItems]) => {
             itemsHtml += `
                             <tr class="bg-gray-50/80 border-t border-b border-gray-150 text-[10px] font-black uppercase text-[#801416] tracking-wider">
-                              <td colspan="4" class="py-2.5 px-4 font-black">DEPARTMENT: ${cleanDeptName}</td>
+                              <td colspan="5" class="py-2.5 px-4 font-black">DEPARTMENT: ${cleanDeptName}</td>
                             </tr>
                         `;
 
@@ -3245,57 +3262,59 @@ exports.getSharePDF = async (req, res) => {
                 );
               }
 
-              const persons = deptMeta ? deptMeta.persons : Math.ceil(qty / 2);
-              const sets = deptMeta ? deptMeta.sets : 2;
+              const persons = deptMeta ? Number(deptMeta.persons || 0) : 0;
+              const sets = deptMeta ? Number(deptMeta.sets || 0) : 0;
+              const showDivisionHeader = Boolean(divisionName) || persons > 0;
               const divisionLabel = divisionName
                 ? `Division: ${divisionName}`
                 : "Main Division";
-              const deptHeader = `${divisionLabel} (${persons} Persons × ${sets} Sets)`;
+              const deptHeader = showDivisionHeader
+                ? (persons > 0 ? `${divisionLabel} (${persons} Persons × ${sets} Sets)` : divisionLabel)
+                : "";
 
-              const designNotes = item.size_breakdown?.design_number || "";
-              const productLine = designNotes
-                ? `${pTypeName} - ${designNotes}`
-                : `${pTypeName}`;
+              const productLine = `${pTypeName}`;
 
-              const fabricId = item.size_breakdown?.fabric_id;
-              const fabric = fabricsList.find(
-                (f) => String(f.id) === String(fabricId),
+              const isSetFabric = Boolean(
+                item.size_breakdown?.is_set_fabric ||
+                item.size_breakdown?.item_kind === "SET_FABRIC",
               );
-              const fabricBrand = fabric
-                ? fabric.brand_name || fabric.name || "Custom Fabric"
-                : "Custom Fabric";
-              const mainFabricLine = fabricId ? `FAB(M) - ${fabricBrand}` : "";
+              const sfData = item.size_breakdown?.set_fabric;
+              let setFabricLine = "";
+              if (isSetFabric && sfData && Array.isArray(sfData.components)) {
+                const compSummary = sfData.components
+                  .map((c) => `${c.pieces_per_set || 1}× ${c.product_name || c.art_number || "Item"} (${Number(c.meters_per_piece || 0).toFixed(2)}m/pc)`)
+                  .join(" + ");
+                const mPerSet = Number(sfData.meters_per_set || 0);
+                setFabricLine = `${compSummary}${mPerSet > 0 ? ` — ${mPerSet.toFixed(2)}m/set` : ""}`;
+              }
+
+              const fabricId = item.fabric_id || item.size_breakdown?.fabric_id;
+              const fabric = fabricsList.find((f) => String(f.id) === String(fabricId));
+              const mainFabricLine = fabricId ? `Fabric (M): ${formatPdfFabricName(fabric)}` : "";
 
               const att1Id = item.size_breakdown?.attachment_fabric1_id;
-              const att1Fabric = fabricsList.find(
-                (f) => String(f.id) === String(att1Id),
-              );
-              const att1Brand = att1Fabric
-                ? att1Fabric.brand_name || att1Fabric.name
-                : "";
-              const att1Line = att1Id ? `FAB(A) - ${att1Brand}` : "";
+              const att1Fabric = fabricsList.find((f) => String(f.id) === String(att1Id));
+              const att1Line = att1Id ? `Fabric (A1): ${formatPdfFabricName(att1Fabric)}` : "";
 
               const att2Id = item.size_breakdown?.attachment_fabric2_id;
-              const att2Fabric = fabricsList.find(
-                (f) => String(f.id) === String(att2Id),
-              );
-              const att2Brand = att2Fabric
-                ? att2Fabric.brand_name || att2Fabric.name
-                : "";
-              const att2Line = att2Id ? `FAB(A) - ${att2Brand}` : "";
+              const att2Fabric = fabricsList.find((f) => String(f.id) === String(att2Id));
+              const att2Line = att2Id ? `Fabric (A2): ${formatPdfFabricName(att2Fabric)}` : "";
 
               const selectedSize = item.size_breakdown?.selected_size || item.selected_size;
               const sizeLine = selectedSize ? `<div class="text-gray-500 text-[10px] font-semibold mt-0.5">Size: <span class="font-bold text-gray-800">${selectedSize}</span></div>` : "";
+              const itemDesc = (item.description || item.size_breakdown?.description || "").trim();
+              const descLine = itemDesc ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${itemDesc}</div>` : "";
 
               const itemDetailsHtml = `
                                 <div class="py-0.5 text-left">
-                                  <div class="font-bold text-gray-500 uppercase text-[9px] tracking-wider">${deptHeader}</div>
+                                  ${deptHeader ? `<div class="font-bold text-gray-500 uppercase text-[9px] tracking-wider">${deptHeader}</div>` : ""}
                                   <div class="font-bold text-gray-800 text-xs">${productLine}</div>
-                                  <div class="text-gray-500 text-[10px] font-semibold mt-0.5">Quantity: <span class="font-bold text-gray-800">${qty} pcs</span></div>
+                                  ${mainFabricLine ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${mainFabricLine}</div>` : ""}
+                                  ${att1Line ? `<div class="text-gray-500 text-[10px] font-medium">${att1Line}</div>` : ""}
+                                  ${att2Line ? `<div class="text-gray-500 text-[10px] font-medium">${att2Line}</div>` : ""}
+                                  ${setFabricLine ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${setFabricLine}</div>` : ""}
                                   ${sizeLine}
-                                  ${mainFabricLine ? `<div class="text-gray-400 text-[10px] font-medium">${mainFabricLine}</div>` : ""}
-                                  ${att1Line ? `<div class="text-gray-400 text-[10px] font-medium">${att1Line}</div>` : ""}
-                                  ${att2Line ? `<div class="text-gray-400 text-[10px] font-medium">${att2Line}</div>` : ""}
+                                  ${descLine}
                                 </div>
                               `;
 
@@ -3306,8 +3325,9 @@ exports.getSharePDF = async (req, res) => {
                               <tr class="border-b border-gray-100 hover:bg-gray-50 transition-colors">
                                 <td class="py-3 px-4 text-center text-xs font-bold text-gray-600 align-top">${itemIndex++}</td>
                                 <td class="py-3 px-4 align-top">${itemDetailsHtml}</td>
-                                <td class="py-3 px-4 text-gray-700 text-xs text-right font-mono whitespace-nowrap align-top">₹ ${price.toFixed(2)}</td>
-                                <td class="py-3 px-4 text-[#C82A2B] text-xs text-right font-black font-mono whitespace-nowrap align-top">₹ ${total.toFixed(2)}</td>
+                                <td class="py-3 px-4 text-gray-800 text-xs text-right font-bold font-mono whitespace-nowrap align-top">${qty} pcs</td>
+                                <td class="py-3 px-4 text-gray-700 text-xs text-right font-mono whitespace-nowrap align-top">₹ ${fmtINR(price)}</td>
+                                <td class="py-3 px-4 text-[#C82A2B] text-xs text-right font-black font-mono whitespace-nowrap align-top">₹ ${fmtINR(total)}</td>
                               </tr>
                             `;
             });
@@ -3321,19 +3341,9 @@ exports.getSharePDF = async (req, res) => {
               item.product_types?.name ||
               item.product_type_name ||
               "Uniform Item";
-            const fabricId = item.size_breakdown?.fabric_id;
-            const fabric = fabricsList.find(
-              (f) => String(f.id) === String(fabricId),
-            );
-            const fabricBrand = fabric
-              ? fabric.brand_name || fabric.name || "Custom Fabric"
-              : "Custom Fabric";
-            const className = item.size_breakdown?.class_name;
-            const classPrefix = className ? `[${className}] ` : "";
-
-            const designNum =
-              item.size_breakdown?.product_design_number ||
-              item.size_breakdown?.design_number;
+            const fabricId = item.fabric_id || item.size_breakdown?.fabric_id;
+            const fabric = fabricsList.find((f) => String(f.id) === String(fabricId));
+            const mainFabricLine = fabricId ? `Fabric (M): ${formatPdfFabricName(fabric)}` : "";
 
             const qty = Number(item.quantity) || 0;
             const price = Number(item.unit_price) || 0;
@@ -3341,13 +3351,15 @@ exports.getSharePDF = async (req, res) => {
 
             const selectedSize = item.size_breakdown?.selected_size || item.selected_size;
             const sizeLine = selectedSize ? `<div class="text-gray-500 text-[10px] font-semibold mt-0.5">Size: <span class="font-bold text-gray-800">${selectedSize}</span></div>` : "";
+            const itemDesc = (item.description || item.size_breakdown?.description || "").trim();
+            const descLine = itemDesc ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${itemDesc}</div>` : "";
 
             const itemDetailsHtml = `
               <div class="py-0.5 text-left">
-                <span class="font-bold text-gray-800 text-xs">${classPrefix}${pTypeName}${designNum ? ` (${designNum})` : ""}</span>
-                <div class="text-gray-500 text-[10px] font-semibold mt-0.5">Quantity: <span class="font-bold text-gray-800">${qty} pcs</span></div>
+                <div class="font-bold text-gray-800 text-xs">${pTypeName}</div>
+                ${mainFabricLine ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${mainFabricLine}</div>` : ""}
                 ${sizeLine}
-                ${fabricBrand && fabricBrand !== "Custom Fabric" ? `<div class="text-gray-400 text-[10px] font-medium">${fabricBrand}</div>` : ""}
+                ${descLine}
               </div>
             `;
 
@@ -3355,13 +3367,86 @@ exports.getSharePDF = async (req, res) => {
                           <tr class="border-b border-gray-100 hover:bg-gray-50 transition-colors">
                             <td class="py-3 px-4 text-center text-xs font-bold text-gray-600 align-top">${itemIndex++}</td>
                             <td class="py-3 px-4 align-top">${itemDetailsHtml}</td>
-                            <td class="py-3 px-4 text-gray-700 text-xs text-right font-mono whitespace-nowrap align-top">₹ ${price.toFixed(2)}</td>
-                            <td class="py-3 px-4 text-[#C82A2B] text-xs text-right font-black font-mono whitespace-nowrap align-top">₹ ${total.toFixed(2)}</td>
+                            <td class="py-3 px-4 text-gray-800 text-xs text-right font-bold font-mono whitespace-nowrap align-top">${qty} pcs</td>
+                            <td class="py-3 px-4 text-gray-700 text-xs text-right font-mono whitespace-nowrap align-top">₹ ${fmtINR(price)}</td>
+                            <td class="py-3 px-4 text-[#C82A2B] text-xs text-right font-black font-mono whitespace-nowrap align-top">₹ ${fmtINR(total)}</td>
                           </tr>
                         `;
           });
         }
       }
+
+      // Separate Fabrics Supplied table (if present)
+      let separateFabricsHtml = "";
+      const sepFabrics = quote.metrics_summary?.separate_fabrics;
+      if (Array.isArray(sepFabrics) && sepFabrics.length > 0) {
+        const sepRows = sepFabrics
+          .map((sf) => {
+            const fab = fabricsList.find((f) => String(f.id) === String(sf.fabric_id));
+            const fabName = formatPdfFabricName(fab);
+            const meters = Number(sf.meters) || 0;
+            const rate = Number(sf.rate) || 0;
+            const total = meters * rate;
+            return `
+              <tr class="border-b border-gray-100">
+                <td class="py-2.5 px-4 text-xs font-bold text-gray-800">${fabName}</td>
+                <td class="py-2.5 px-4 text-xs text-right font-mono text-gray-700">${meters} m</td>
+                <td class="py-2.5 px-4 text-xs text-right font-mono text-gray-700">₹ ${fmtINR(rate)}</td>
+                <td class="py-2.5 px-4 text-xs text-right font-black font-mono text-[#C82A2B]">₹ ${fmtINR(total)}</td>
+              </tr>
+            `;
+          })
+          .join("");
+        separateFabricsHtml = `
+          <div class="avoid-break py-4">
+            <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-3">Separate Fabric Materials Supplied</p>
+            <div class="border border-gray-150 rounded-2xl overflow-hidden shadow-sm">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="bg-gray-50 border-b border-gray-150 text-[9px] font-black uppercase tracking-widest text-gray-500">
+                    <th class="py-2.5 px-4">Fabric Details</th>
+                    <th class="py-2.5 px-4 text-right whitespace-nowrap w-24">Meters</th>
+                    <th class="py-2.5 px-4 text-right whitespace-nowrap w-32">Rate / Meter</th>
+                    <th class="py-2.5 px-4 text-right whitespace-nowrap w-36">Total Price</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-100">${sepRows}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+
+      // Extra Charges table (if present)
+      let extraChargesHtml = "";
+      const extraCharges = quote.metrics_summary?.extra_charges;
+      if (Array.isArray(extraCharges) && extraCharges.length > 0) {
+        const ecRows = extraCharges
+          .map((ec) => {
+            const amt = Number(ec.amount || ec.total || 0);
+            return `
+              <tr class="border-b border-gray-100">
+                <td class="py-2 px-4 text-xs font-bold text-gray-800">${ec.name || ec.description || "Additional Charge"}</td>
+                <td class="py-2 px-4 text-xs text-right font-black font-mono text-gray-900">₹ ${fmtINR(amt)}</td>
+              </tr>
+            `;
+          })
+          .join("");
+        extraChargesHtml = `
+          <div class="avoid-break py-3">
+            <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-2">Extra Charges</p>
+            <div class="border border-gray-150 rounded-2xl overflow-hidden shadow-sm max-w-md ml-auto">
+              <table class="w-full text-left border-collapse">
+                <tbody class="divide-y divide-gray-100">${ecRows}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+
+      const isTaxInclusive = Boolean(
+        quote.is_tax_inclusive ?? quote.metrics_summary?.is_tax_inclusive,
+      );
 
       const compiledHtml = `
           <div class="mx-auto relative bg-white print-container">
@@ -3392,16 +3477,11 @@ exports.getSharePDF = async (req, res) => {
             </div>
 
             <!-- CLIENT & TARGET INFO -->
-            <div class="avoid-break grid grid-cols-3 gap-6 py-5 border-b border-gray-100 text-xs">
+            <div class="avoid-break grid grid-cols-2 gap-6 py-5 border-b border-gray-100 text-xs">
               <div>
                 <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest">Prepared For</p>
                 <p class="text-sm font-black text-gray-800 mt-1">${quote.organizations?.name || "Customer"}</p>
                 <p class="text-gray-500 mt-0.5 font-medium">Associated Uniform Contract Client</p>
-              </div>
-              <div class="text-center">
-                <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest">Group Design Number</p>
-                <p class="text-sm font-black text-[#C82A2B] mt-1">${quote.group_design_number?.code || "—"}</p>
-                <p class="text-gray-500 mt-0.5 font-medium">Auto-generated Design Collection</p>
               </div>
               <div class="text-right">
                 <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest">Expected Delivery Target</p>
@@ -3422,11 +3502,8 @@ exports.getSharePDF = async (req, res) => {
                 : ""
             }
 
-            <!-- DEPARTMENTS BREAKDOWN SECTION -->
-            ${departmentsHtml}
-
             <!-- SPECIFICATIONS TABLE -->
-            <div class="page-break-before py-6" style="page-break-before: always; break-before: page;">
+            <div class="${quote.metrics_summary?.cover_letter ? 'page-break-before ' : ''}py-6" ${quote.metrics_summary?.cover_letter ? 'style="page-break-before: always; break-before: page;"' : ''}>
               <p class="avoid-break text-[9px] font-black text-gray-400 uppercase tracking-widest mb-3">Quotation Product Specifications</p>
               <div class="border border-gray-150 rounded-2xl overflow-hidden shadow-sm">
                 <table class="w-full text-left border-collapse" style="width: 100%;">
@@ -3434,6 +3511,7 @@ exports.getSharePDF = async (req, res) => {
                     <tr class="bg-gray-50 border-b border-gray-150 text-[9px] font-black uppercase tracking-widest text-gray-500">
                       <th class="py-3 px-4 text-center w-14 whitespace-nowrap">Sl. No.</th>
                       <th class="py-3 px-4">Item Name</th>
+                      <th class="py-3 px-4 text-right whitespace-nowrap w-24">Qty</th>
                       <th class="py-3 px-4 text-right whitespace-nowrap w-32">Rate</th>
                       <th class="py-3 px-4 text-right whitespace-nowrap w-36">Total Price</th>
                     </tr>
@@ -3445,22 +3523,25 @@ exports.getSharePDF = async (req, res) => {
               </div>
             </div>
 
+            ${separateFabricsHtml}
+            ${extraChargesHtml}
+
             <!-- PRICING & GST COMPILATION -->
             <div class="avoid-break py-5 border-t border-gray-100 flex justify-end">
-              <table style="width: 320px; border-collapse: collapse;" class="text-xs font-bold text-gray-500">
+              <table style="width: 340px; border-collapse: collapse;" class="text-xs font-bold text-gray-500">
                 <tbody>
                   <tr>
-                    <td style="padding: 4px 0; text-align: left;">Subtotal (Pre-Tax):</td>
-                    <td style="padding: 4px 0; text-align: right;" class="font-mono text-gray-800 font-black">₹ ${subtotal.toFixed(2)}</td>
+                    <td style="padding: 4px 0; text-align: left;">Subtotal (${isTaxInclusive ? 'Tax Inclusive' : 'Pre-Tax'}):</td>
+                    <td style="padding: 4px 0; text-align: right;" class="font-mono text-gray-800 font-black">₹ ${fmtINR(subtotal)}</td>
                   </tr>
                   <tr style="border-bottom: 1px solid #f3f4f6;">
                     <td style="padding: 4px 0 8px 0; text-align: left;">GST Tax (${subtotal > 0 ? `${Math.round((gstValue / subtotal) * 1000) / 10}%` : `${gstRate}%`}):</td>
-                    <td style="padding: 4px 0 8px 0; text-align: right;" class="font-mono text-red-500 font-black">₹ ${gstValue.toFixed(2)}</td>
+                    <td style="padding: 4px 0 8px 0; text-align: right;" class="font-mono text-red-500 font-black">₹ ${fmtINR(gstValue)}</td>
                   </tr>
                   <tr>
                     <td colspan="2" style="padding-top: 10px; text-align: right;">
-                      <p class="text-[9px] font-black uppercase text-gray-400 tracking-wider">Total Contract Value</p>
-                      <p class="text-2xl font-black italic font-outfit text-[#C82A2B] mt-0.5">₹ ${finalValue.toFixed(2)}</p>
+                      <p class="text-[9px] font-black uppercase text-gray-400 tracking-wider">Total Contract Value (${isTaxInclusive ? 'Tax Incl.' : '+GST'})</p>
+                      <p class="text-2xl font-black italic font-outfit text-[#C82A2B] mt-0.5">₹ ${fmtINR(finalValue)}</p>
                     </td>
                   </tr>
                 </tbody>

@@ -36,6 +36,8 @@ app.use("/api/art-number-hub", require("./routes/artNumberHub.js"));
 app.use("/api/templates", require("./routes/template.js"));
 app.use("/api/staff-measurements", require("./routes/staffMeasurement.js"));
 app.use("/api/inventory", require("./routes/inventory.js"));
+app.use("/api/stock-tiers", require("./routes/stockTiers.js"));
+app.use("/api/stock-transfers", require("./routes/stockTransfers.js"));
 // Direct aliases for fabrics, trims, and accessories
 app.use("/api/fabrics", (req, res, next) => {
   req.url = "/fabrics" + (req.url === "/" ? "" : req.url);

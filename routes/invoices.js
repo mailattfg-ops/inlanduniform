@@ -16,6 +16,11 @@ router.post(
   invoiceController.createInvoiceFromOrder,
 );
 router.post("/", authMiddleware, invoiceController.createInvoice);
+router.post(
+  "/:id/convert-to-tax",
+  authMiddleware,
+  invoiceController.convertProformaToTaxInvoice,
+);
 router.put("/:id", authMiddleware, invoiceController.updateInvoice);
 router.delete("/:id", authMiddleware, invoiceController.deleteInvoice);
 

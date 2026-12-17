@@ -367,6 +367,12 @@ exports.getBranchInventory = async (req, res) => {
 };
 
 exports.adjustBranchInventory = async (req, res) => {
+    return res.status(403).json({
+        error: 'Manual stock adjustments are disabled. Stock is updated only through GRN Entry & Approval.'
+    });
+};
+
+async function _disabledAdjustBranchInventory(req, res) {
     try {
         const { branch_id, item_type, item_name, item_code, quantity, type, notes, vendor_bill_no, lump_no, batch_no } = req.body;
         const isAdmin = isGlobalAdmin(req.user);

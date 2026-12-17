@@ -1,5 +1,123 @@
 const supabase = require('../config/supabase');
-const { isHqOrAdminUser, applyBranchPricingToRecord } = require('../utils/branchAccess');
+const { isHqOrAdminUser, applyBranchPricingToRecord, isFactoryUnit, assertWarehouseBranch, getHqWarehouseBranchId } = require('../utils/branchAccess');
+
+/**
+ * Sync existing stock from branch_inventory, fabrics, trims, and product_stocks
+ * into inventory_balances (only creating missing rows so reserved/committed deductions are preserved).
+ */
+async function syncExistingInventoryToOpenStock() {
+  try {
+    const { data: existingRows, error: exErr } = await supabase
+      .from('inventory_balances')
+      .select('branch_id, item_type, product_id, fabric_id, trim_id, item_name, size');
+    if (exErr) return; // Table not migrated yet
+
+    const existingKeys = new Set(
+      (existingRows || []).map((r) => {
+        const refId = r.fabric_id || r.trim_id || r.product_id || r.item_name || '';
+        return `${r.branch_id}|${r.item_type}|${refId}|${r.size || ''}`;
+      })
+    );
+
+    const hqBranchId = await getHqWarehouseBranchId();
+    const { data: allBranches } = await supabase.from('branches').select('*');
+    const branchMap = new Map((allBranches || []).map((b) => [Number(b.id), b]));
+
+    const toInsert = [];
+
+    // 1. Sync branch_inventory (excluding Factory units)
+    const { data: bInv } = await supabase.from('branch_inventory').select('*').gt('quantity', 0);
+    for (const row of bInv || []) {
+      const br = branchMap.get(Number(row.branch_id));
+      if (!row.branch_id || (br && isFactoryUnit(br))) continue;
+      const tierType = row.item_type === 'fabric' ? 'fabric' : row.item_type === 'trim' ? 'trim' : 'product';
+      const refId = row.item_id ? Number(row.item_id) : row.item_name;
+      const sizeVal = row.size || '';
+      const key = `${row.branch_id}|${tierType}|${refId}|${sizeVal}`;
+      if (existingKeys.has(key)) continue;
+      existingKeys.add(key);
+      toInsert.push({
+        branch_id: Number(row.branch_id),
+        item_type: tierType,
+        product_id: tierType === 'product' && row.item_id ? Number(row.item_id) : null,
+        fabric_id: tierType === 'fabric' && row.item_id ? Number(row.item_id) : null,
+        trim_id: tierType === 'trim' && row.item_id ? Number(row.item_id) : null,
+        item_name: row.item_name || `Item #${row.item_id}`,
+        size: sizeVal,
+        open_qty: Number(row.quantity || 0),
+        reserved_qty: 0,
+        committed_qty: 0,
+        unit_price: 0,
+      });
+    }
+
+    // 2. Sync central fabrics / trims / product_stocks under HQ Central Warehouse
+    if (hqBranchId) {
+      const [{ data: fabs }, { data: trms }, { data: pStocks }] = await Promise.all([
+        supabase.from('fabrics').select('id, name, brand_name, quantity, cost_per_meter').gt('quantity', 0),
+        supabase.from('trims').select('id, name, quantity, cost_per_unit').gt('quantity', 0),
+        supabase.from('product_stocks').select('product_id, size, quantity, products(id, name, selling_price, cost_price)').gt('quantity', 0),
+      ]);
+
+      for (const f of fabs || []) {
+        const key = `${hqBranchId}|fabric|${f.id}|`;
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        toInsert.push({
+          branch_id: hqBranchId,
+          item_type: 'fabric',
+          fabric_id: f.id,
+          item_name: [f.brand_name, f.name].filter(Boolean).join(' ') || `Fabric #${f.id}`,
+          size: '',
+          open_qty: Number(f.quantity || 0),
+          reserved_qty: 0,
+          committed_qty: 0,
+          unit_price: Number(f.cost_per_meter || 0),
+        });
+      }
+
+      for (const t of trms || []) {
+        const key = `${hqBranchId}|trim|${t.id}|`;
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        toInsert.push({
+          branch_id: hqBranchId,
+          item_type: 'trim',
+          trim_id: t.id,
+          item_name: t.name || `Trim #${t.id}`,
+          size: '',
+          open_qty: Number(t.quantity || 0),
+          reserved_qty: 0,
+          committed_qty: 0,
+          unit_price: Number(t.cost_per_unit || 0),
+        });
+      }
+
+      for (const ps of pStocks || []) {
+        const key = `${hqBranchId}|product|${ps.product_id}|${ps.size || ''}`;
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        toInsert.push({
+          branch_id: hqBranchId,
+          item_type: 'product',
+          product_id: ps.product_id,
+          item_name: ps.products?.name || `Product #${ps.product_id}`,
+          size: ps.size || '',
+          open_qty: Number(ps.quantity || 0),
+          reserved_qty: 0,
+          committed_qty: 0,
+          unit_price: Number(ps.products?.selling_price || ps.products?.cost_price || 0),
+        });
+      }
+    }
+
+    if (toInsert.length > 0) {
+      await supabase.from('inventory_balances').insert(toInsert);
+    }
+  } catch (syncErr) {
+    console.warn('[StockTier] syncExistingInventoryToOpenStock warning:', syncErr.message);
+  }
+}
 
 /**
  * GET /api/stock-tiers/summary
@@ -9,14 +127,15 @@ const { isHqOrAdminUser, applyBranchPricingToRecord } = require('../utils/branch
  */
 exports.getStockSummary = async (req, res) => {
   try {
+    await syncExistingInventoryToOpenStock();
     const isHq = await isHqOrAdminUser(req.user);
     const userBranchId = req.user?.branchId ? Number(req.user.branchId) : null;
     const requestedBranchId = req.query.branch_id && req.query.branch_id !== 'all' ? Number(req.query.branch_id) : null;
 
-    // 1. Open Stock (global across all branches & HQ)
+    // 1. Open Stock (global across all warehouse branches & HQ; excludes Central Factory production units)
     let openQ = supabase
       .from('inventory_balances')
-      .select('*, branches(id, name, code, is_hq)')
+      .select('*, branches(id, name, code, tier, is_hq, is_factory, has_warehouse)')
       .gt('open_qty', 0)
       .order('updated_at', { ascending: false });
     if (requestedBranchId) {
@@ -39,17 +158,19 @@ exports.getStockSummary = async (req, res) => {
       throw openErr;
     }
 
-    const openStock = (openData || []).map((row) =>
-      applyBranchPricingToRecord(
-        {
-          ...row,
-          branch_name: row.branches?.name || `Branch #${row.branch_id}`,
-          is_hq_location: Boolean(row.branches?.is_hq),
-        },
-        isHq,
-        ['unit_price']
-      )
-    );
+    const openStock = (openData || [])
+      .filter((row) => !row.branches || !isFactoryUnit(row.branches))
+      .map((row) =>
+        applyBranchPricingToRecord(
+          {
+            ...row,
+            branch_name: row.branches?.name || `Branch #${row.branch_id}`,
+            is_hq_location: Boolean(row.branches?.is_hq),
+          },
+          isHq,
+          ['unit_price']
+        )
+      );
 
     // 2. Reserved Stock (Deal) — HQ sees all, Branch sees ONLY own
     let resQ = supabase
@@ -117,11 +238,23 @@ exports.getStockSummary = async (req, res) => {
  * Add or update Open Stock at a branch/HQ location.
  */
 exports.adjustOpenStock = async (req, res) => {
+  return res.status(403).json({
+    error: 'Manual stock additions are disabled. Stock is updated only through GRN Entry & Approval.',
+  });
+};
+
+async function _disabledAdjustOpenStock(req, res) {
   try {
     const isHq = await isHqOrAdminUser(req.user);
+    const defaultHqId = await getHqWarehouseBranchId();
     const targetBranchId = isHq && req.body.branch_id
       ? Number(req.body.branch_id)
-      : Number(req.user?.branchId || req.body.branch_id || 1);
+      : Number(req.user?.branchId || req.body.branch_id || defaultHqId || 1);
+
+    const whCheck = await assertWarehouseBranch(targetBranchId);
+    if (!whCheck.ok) {
+      return res.status(400).json({ error: whCheck.error });
+    }
 
     const { item_type = 'product', product_id, fabric_id, trim_id, item_name, size = '', qty, unit_price = 0 } = req.body || {};
     const addQty = Number(qty || 0);
@@ -354,12 +487,20 @@ exports.commitForOrderProforma = async (req, res) => {
         .eq('status', 'ACTIVE');
       for (const da of dealAllocs || []) {
         if (fromReserved >= reqQty) break;
-        const take = Math.min(Number(da.qty || 0), reqQty - fromReserved);
+        const daQty = Number(da.qty || 0);
+        const take = Math.min(daQty, reqQty - fromReserved);
         fromReserved += take;
-        await supabase
-          .from('stock_allocations')
-          .update({ status: 'CONSUMED', updated_at: new Date().toISOString() })
-          .eq('id', da.id);
+        if (take >= daQty) {
+          await supabase
+            .from('stock_allocations')
+            .update({ status: 'CONSUMED', updated_at: new Date().toISOString() })
+            .eq('id', da.id);
+        } else {
+          await supabase
+            .from('stock_allocations')
+            .update({ qty: daQty - take, updated_at: new Date().toISOString() })
+            .eq('id', da.id);
+        }
       }
     }
 

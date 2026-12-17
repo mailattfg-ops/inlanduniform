@@ -109,10 +109,60 @@ function applyBranchPricingToRecord(record, isHq, priceKeys = ['base_price', 'se
   return copy;
 }
 
+function isFactoryUnit(branch) {
+  if (!branch) return false;
+  if (branch.is_factory === true || branch.has_warehouse === false) return true;
+  const tier = String(branch.tier || '').trim().toLowerCase();
+  const name = String(branch.name || '').trim().toLowerCase();
+  return tier === 'factory' || name.includes('factory');
+}
+
+function isWarehouseLocation(branch) {
+  return Boolean(branch) && !isFactoryUnit(branch);
+}
+
+async function assertWarehouseBranch(branchId) {
+  if (!branchId) return { ok: false, error: 'Branch ID is required.' };
+  const { data: branch } = await supabase
+    .from('branches')
+    .select('*')
+    .eq('id', Number(branchId))
+    .maybeSingle();
+  if (!branch) return { ok: false, error: `Branch #${branchId} not found.` };
+  if (isFactoryUnit(branch)) {
+    return {
+      ok: false,
+      error: `${branch.name || 'Central Factory'} is a production unit and does not hold warehouse stock. Use HQ Central Warehouse instead.`,
+    };
+  }
+  return { ok: true, branch };
+}
+
+async function getHqWarehouseBranchId() {
+  const { data: branches } = await supabase.from('branches').select('*').order('id', { ascending: true });
+  const list = branches || [];
+  const hq = list.find(
+    (b) =>
+      !isFactoryUnit(b) &&
+      (b.is_hq === true ||
+        String(b.tier || '').toLowerCase() === 'corporate' ||
+        String(b.name || '').toLowerCase().includes('hq') ||
+        String(b.name || '').toLowerCase().includes('head office') ||
+        String(b.code || '').toLowerCase() === 'hq')
+  );
+  if (hq) return hq.id;
+  const firstWh = list.find(isWarehouseLocation);
+  return firstWh ? firstWh.id : null;
+}
+
 module.exports = {
   BRANCH_MARKUP_MULTIPLIER,
   isHqOrAdminUser,
   resolveEffectiveBranchId,
   computeBranchPrice,
   applyBranchPricingToRecord,
+  isFactoryUnit,
+  isWarehouseLocation,
+  assertWarehouseBranch,
+  getHqWarehouseBranchId,
 };

@@ -1,6 +1,6 @@
 const supabase = require('../config/supabase');
 const { generateNextDocumentNumber } = require('../utils/documentNumberGenerator');
-const { isHqOrAdminUser, computeBranchPrice } = require('../utils/branchAccess');
+const { isHqOrAdminUser, computeBranchPrice, assertWarehouseBranch } = require('../utils/branchAccess');
 const { postJournalEntry } = require('../services/accountingService');
 
 exports.listTransfers = async (req, res) => {
@@ -55,6 +55,11 @@ exports.createAndDispatchTransfer = async (req, res) => {
       supabase.from('branches').select('*').eq('id', srcBranchId).maybeSingle(),
       supabase.from('branches').select('*').eq('id', dstBranchId).maybeSingle(),
     ]);
+
+    const srcCheck = await assertWarehouseBranch(srcBranchId);
+    if (!srcCheck.ok) return res.status(400).json({ error: srcCheck.error });
+    const dstCheck = await assertWarehouseBranch(dstBranchId);
+    if (!dstCheck.ok) return res.status(400).json({ error: dstCheck.error });
 
     const todayStr = new Date().toISOString().slice(0, 10);
     const transferNo = await generateNextDocumentNumber(supabase, {
@@ -200,9 +205,9 @@ exports.createAndDispatchTransfer = async (req, res) => {
         source_type: 'StockTransferOut',
         source_id: transfer.id,
         lines: [
-          { account: 'Sundry Debtors', debit: totalAmount, credit: 0, description: `Inter-Branch Receivable (${dstBranch?.name || dstBranchId})` },
-          { account: 'Sales Account', debit: 0, credit: Number(subtotal.toFixed(2)), description: `Stock Transfer ${transferNo}` },
-          ...(totalTax > 0 ? [{ account: 'Output GST', debit: 0, credit: Number(totalTax.toFixed(2)), description: 'Output GST on Stock Transfer' }] : []),
+          { account_code: '1401', debit: totalAmount, credit: 0, description: `Inter-Branch Receivable (${dstBranch?.name || dstBranchId})` },
+          { account_code: '4001', debit: 0, credit: Number(subtotal.toFixed(2)), description: `Stock Transfer ${transferNo}` },
+          ...(totalTax > 0 ? [{ account_code: '2102', debit: 0, credit: Number(totalTax.toFixed(2)), description: 'Output GST on Stock Transfer' }] : []),
         ],
         created_by: req.user?.id,
       });
@@ -295,9 +300,9 @@ exports.receiveTransfer = async (req, res) => {
         source_type: 'StockTransferIn',
         source_id: transfer.id,
         lines: [
-          { account: 'Purchase Account', debit: Number(transfer.subtotal || 0), credit: 0, description: `Stock Transfer Received ${transfer.transfer_no}` },
-          ...(Number(transfer.tax_amount || 0) > 0 ? [{ account: 'Input GST', debit: Number(transfer.tax_amount || 0), credit: 0, description: 'Input GST on Stock Transfer' }] : []),
-          { account: 'Sundry Creditors', debit: 0, credit: Number(transfer.total_amount || 0), description: `Inter-Branch Payable (${transfer.from_branch?.name || transfer.from_branch_id})` },
+          { account_code: '5000', debit: Number(transfer.subtotal || 0), credit: 0, description: `Stock Transfer Received ${transfer.transfer_no}` },
+          ...(Number(transfer.tax_amount || 0) > 0 ? [{ account_code: '2101', debit: Number(transfer.tax_amount || 0), credit: 0, description: 'Input GST on Stock Transfer' }] : []),
+          { account_code: '2201', debit: 0, credit: Number(transfer.total_amount || 0), description: `Inter-Branch Payable (${transfer.from_branch?.name || transfer.from_branch_id})` },
         ],
         created_by: req.user?.id,
       });

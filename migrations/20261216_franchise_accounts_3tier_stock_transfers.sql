@@ -1,19 +1,27 @@
 -- Migration: Franchise Accounting Isolation, 3-Tier Stock & Stock Transfer Invoicing
 -- Idempotent SQL safe to run multiple times
 
--- 1. Extend branches with HQ / Franchise / GSTIN metadata
+-- 1. Extend branches with HQ / Franchise / Factory / Warehouse / GSTIN metadata
 ALTER TABLE IF EXISTS public.branches
   ADD COLUMN IF NOT EXISTS is_hq BOOLEAN DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS is_franchise BOOLEAN DEFAULT TRUE,
+  ADD COLUMN IF NOT EXISTS is_factory BOOLEAN DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS has_warehouse BOOLEAN DEFAULT TRUE,
   ADD COLUMN IF NOT EXISTS gstin TEXT,
   ADD COLUMN IF NOT EXISTS billing_address TEXT,
   ADD COLUMN IF NOT EXISTS franchise_code TEXT;
 
--- Mark branch #1 (or any branch named HQ / Head Office) as HQ by default if none marked yet
+-- Mark Central Factory units as non-warehouse production units
 UPDATE public.branches
-SET is_hq = TRUE, is_franchise = FALSE
-WHERE (LOWER(COALESCE(name, '')) LIKE '%hq%' OR LOWER(COALESCE(name, '')) LIKE '%head office%' OR LOWER(COALESCE(code, '')) = 'hq')
-  AND is_hq IS NOT TRUE;
+SET is_factory = TRUE, has_warehouse = FALSE, is_franchise = FALSE, is_hq = FALSE
+WHERE LOWER(COALESCE(tier, '')) = 'factory'
+   OR LOWER(COALESCE(name, '')) LIKE '%factory%';
+
+-- Mark HQ / Corporate branch as Central Warehouse
+UPDATE public.branches
+SET is_hq = TRUE, has_warehouse = TRUE, is_franchise = FALSE, is_factory = FALSE
+WHERE (LOWER(COALESCE(tier, '')) = 'corporate' OR LOWER(COALESCE(name, '')) LIKE '%hq%' OR LOWER(COALESCE(name, '')) LIKE '%head office%' OR LOWER(COALESCE(code, '')) = 'hq')
+  AND is_factory IS NOT TRUE;
 
 -- 2. Per-branch opening balances for shared Chart of Accounts heads
 CREATE TABLE IF NOT EXISTS public.account_head_branch_balances (

@@ -190,7 +190,7 @@ exports.createInvoice = async (req, res) => {
         const invoice_no = req.body.invoice_number && String(req.body.invoice_number).trim()
             ? String(req.body.invoice_number).trim()
             : await generateNextDocumentNumber(supabase, {
-                prefix: isProforma ? 'PR' : 'INV',
+                prefix: isProforma ? 'PRM' : 'INV',
                 table: 'invoices',
                 column: 'invoice_number',
                 branch: targetBranch,
@@ -230,7 +230,7 @@ exports.createInvoice = async (req, res) => {
             invoice_number: invoice_no,
             order_id: order_id || null,
             organization_id: organization_id || null,
-            branch_id: branch_id || null,
+            branch_id: targetBranch,
             customer_name: customer_name || null,
             sale_type: effectiveSaleType,
             status: effectivePaymentStatus || 'Unpaid',
@@ -359,6 +359,10 @@ exports.createInvoice = async (req, res) => {
                 details: {
                     invoice_no: invoice.invoice_number || invoice_no,
                     customer_name: customer_name,
+                    customer_phone: req.body.customer_phone || null,
+                    customer_address: req.body.customer_address || null,
+                    customer_gstin: req.body.customer_gstin || null,
+                    notes: notes || null,
                     sale_type: effectiveSaleType,
                     order_id: invoice.order_id,
                     total_amount: invoice.total_amount,
@@ -717,6 +721,26 @@ exports.listInvoices = async (req, res) => {
             }
         });
 
+        // Lookup fallback metadata from record_activity_logs for manual invoices/proformas
+        const unlinkedInvIds = (data || [])
+            .filter(i => !i.organizations && !i.orders?.quotations?.organizations && (!i.customer_name || !i.notes))
+            .map(i => i.id);
+        const logMetaMap = new Map();
+        if (unlinkedInvIds.length > 0) {
+            try {
+                const { data: logs } = await supabase
+                    .from('record_activity_logs')
+                    .select('entity_id, details')
+                    .eq('entity_type', 'Invoice')
+                    .in('entity_id', unlinkedInvIds);
+                (logs || []).forEach(l => {
+                    if (l.entity_id && l.details) {
+                        logMetaMap.set(Number(l.entity_id), l.details);
+                    }
+                });
+            } catch (_) {}
+        }
+
         // Enrich all invoices with dynamic due status & credit deductions
         const enriched = (data || []).map(inv => {
             const orderCredit = inv.order_id ? (orderPaymentsMap.get(inv.order_id) || 0) : 0;
@@ -740,14 +764,24 @@ exports.listInvoices = async (req, res) => {
                 inv.total_amount,
                 inv.due_date
             );
-            const customerObj = inv.organizations || inv.orders?.quotations?.organizations || null;
+            const logMeta = logMetaMap.get(Number(inv.id)) || {};
+            const customerObj = inv.organizations || inv.orders?.quotations?.organizations || (
+                (logMeta.customer_name || inv.customer_name) ? {
+                    name: logMeta.customer_name || inv.customer_name,
+                    phone: logMeta.customer_phone || undefined,
+                    address: logMeta.customer_address || undefined,
+                    gst_number: logMeta.customer_gstin || undefined,
+                } : null
+            );
+            const resolvedNotes = inv.notes || logMeta.notes || '';
             return {
                 ...inv,
                 invoice_no: inv.invoice_number || inv.invoice_no,
                 order_no: inv.orders?.order_no || null,
                 customer: customerObj,
                 organizations: customerObj,
-                customer_name: customerObj?.name || inv.customer_name || 'Bulk Order Client',
+                customer_name: customerObj?.name || inv.customer_name || logMeta.customer_name || 'Walk-in Customer',
+                notes: resolvedNotes,
                 payment_status: effectiveStatus,
                 paid_amount: effectivePaid,
                 existing_credits: effectivePaid,
@@ -981,6 +1015,27 @@ exports.convertProformaToTaxInvoice = async (req, res) => {
         const dueDateStr = formatDateOnly(dueDateObj);
         const targetBranch = proforma.branch_id || req.user?.branchId || 1;
 
+        let pfMeta = {};
+        if (!proforma.organizations) {
+            try {
+                const { data: pfLog } = await supabase
+                    .from('record_activity_logs')
+                    .select('details')
+                    .eq('entity_type', 'Invoice')
+                    .eq('entity_id', proforma.id)
+                    .maybeSingle();
+                if (pfLog?.details) pfMeta = pfLog.details;
+            } catch (_) {}
+        }
+
+        const resolvedCustomerName = proforma.organizations?.name || proforma.customer_name || pfMeta.customer_name || 'Walk-in Customer';
+        const resolvedCustomerObj = proforma.organizations || {
+            name: resolvedCustomerName,
+            phone: pfMeta.customer_phone || undefined,
+            address: pfMeta.customer_address || undefined,
+            gst_number: pfMeta.customer_gstin || undefined,
+        };
+
         const taxInvoiceNo = await generateNextDocumentNumber(supabase, {
             prefix: 'INV',
             table: 'invoices',
@@ -993,7 +1048,7 @@ exports.convertProformaToTaxInvoice = async (req, res) => {
             invoice_number: taxInvoiceNo,
             organization_id: proforma.organization_id || null,
             branch_id: targetBranch,
-            customer_name: proforma.organizations?.name || proforma.customer_name || 'Walk-in Customer',
+            customer_name: resolvedCustomerName,
             sale_type: proforma.organization_id ? 'bulk' : 'retail',
             status: 'Unpaid',
             subtotal: proforma.subtotal,
@@ -1003,7 +1058,7 @@ exports.convertProformaToTaxInvoice = async (req, res) => {
             credit_period_days: creditDays,
             invoice_date: invDateStr,
             due_date: dueDateStr,
-            notes: proforma.notes ? `Converted from ${proforma.invoice_number}. ${proforma.notes}` : `Converted from ${proforma.invoice_number}`,
+            notes: (proforma.notes || pfMeta.notes) ? `Converted from ${proforma.invoice_number}. ${proforma.notes || pfMeta.notes}` : `Converted from ${proforma.invoice_number}`,
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
         };
@@ -1062,10 +1117,34 @@ exports.convertProformaToTaxInvoice = async (req, res) => {
             .update({ status: 'Converted', updated_at: new Date().toISOString() })
             .eq('id', proforma.id);
 
+        try {
+            await supabase.from('record_activity_logs').insert([{
+                entity_type: 'Invoice',
+                entity_id: createdInv.id,
+                action: 'INVOICE_CREATED',
+                performed_by: req.user?.id && /^\d+$/.test(String(req.user.id)) ? parseInt(req.user.id, 10) : null,
+                details: {
+                    invoice_no: createdInv.invoice_number,
+                    customer_name: resolvedCustomerName,
+                    customer_phone: resolvedCustomerObj?.phone || null,
+                    customer_address: resolvedCustomerObj?.address || null,
+                    customer_gstin: resolvedCustomerObj?.gst_number || null,
+                    converted_from_proforma_id: proforma.id,
+                }
+            }]);
+        } catch (_) {}
+
         res.status(201).json({
             ...createdInv,
             invoice_no: createdInv.invoice_number,
-            customer_name: proforma.organizations?.name || proforma.customer_name || 'Walk-in Customer',
+            customer_name: resolvedCustomerName,
+            customer: resolvedCustomerObj,
+            organizations: proforma.organizations || resolvedCustomerObj,
+            invoice_items: srcItems,
+            items: srcItems.map(it => ({
+                ...it,
+                item_description: it.description || it.item_description || 'Item',
+            })),
             converted_from_proforma_id: proforma.id
         });
     } catch (err) {

@@ -372,7 +372,12 @@ exports.createOrganization = async (req, res) => {
     delivery_country,
     is_b2b,
     credit_period_days,
+    client_tag,
+    is_special,
+    is_risk,
   } = req.body;
+
+  let createdUserId = null;
 
   try {
     // 1. Resolve Customer ID (customer_code e.g. CN001) which also serves as portal login ID
@@ -394,6 +399,7 @@ exports.createOrganization = async (req, res) => {
       email && String(email).trim() !== ""
         ? String(email).trim().toLowerCase()
         : null;
+    const profileEmail = cleanEmail || `${portalLoginId.toLowerCase()}@portal.local`;
 
     // Check if username/email already taken in user_profiles
     let userCollisionQuery = supabase.from("user_profiles").select("id");
@@ -463,7 +469,7 @@ exports.createOrganization = async (req, res) => {
         {
           full_name: name,
           username: portalLoginId,
-          email: cleanEmail,
+          email: profileEmail,
           password: resolvedPassword,
           user_type_id: orgRoleId,
         },
@@ -472,6 +478,7 @@ exports.createOrganization = async (req, res) => {
       .single();
 
     if (userError) throw userError;
+    createdUserId = userData?.id || null;
 
     // 3. Create Organization and link to user
     const resolvedPincode = pincode ? String(pincode).trim() : null;
@@ -657,6 +664,11 @@ exports.createOrganization = async (req, res) => {
       },
     });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -925,6 +937,11 @@ exports.updateOrganization = async (req, res) => {
 
     res.json({ success: true, data });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -1075,6 +1092,11 @@ exports.getOrganizationDetails = async (req, res) => {
       orders: orders || [],
     });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -1108,6 +1130,11 @@ exports.getAssignedStaff = async (req, res) => {
     if (error) throw error;
     res.json({ success: true, data });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -1147,6 +1174,11 @@ exports.assignStaff = async (req, res) => {
 
     res.json({ success: true, message: "Staff assignments updated" });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -1176,6 +1208,11 @@ exports.deleteOrganization = async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -1203,6 +1240,11 @@ exports.resetPassword = async (req, res) => {
       username: org.user_profiles?.username || org.user_profiles?.email,
     });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -1597,6 +1639,11 @@ exports.getOrganizationLedger = async (req, res) => {
       }),
     });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };
@@ -1929,6 +1976,11 @@ exports.updateOrganizationNotes = async (req, res) => {
     if (error) throw error;
     res.json({ success: true, notes: data?.notes ?? notesVal });
   } catch (err) {
+    if (createdUserId) {
+      try {
+        await supabase.from("user_profiles").delete().eq("id", createdUserId);
+      } catch (_) {}
+    }
     res.status(500).json({ error: err.message });
   }
 };

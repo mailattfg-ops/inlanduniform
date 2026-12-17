@@ -5,7 +5,32 @@ const { toSafeInt } = require("../utils/sanitize");
 const { generateNextDocumentNumber } = require("../utils/documentNumberGenerator");
 const { suggestDualSize, normalizeSize } = require("../utils/sizing");
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 const { sendMail, apiBaseUrl } = require("../utils/mailer");
+
+let cachedLogoDataUri = null;
+function getCompanyLogoDataUri() {
+  if (cachedLogoDataUri !== null) return cachedLogoDataUri;
+  const candidates = [
+    path.resolve(__dirname, "../../frontend/public/images/logimg.jpeg"),
+    path.resolve(__dirname, "../../frontend/public/logoimg.jpeg"),
+    path.resolve(__dirname, "../../frontend/public/logo.jpeg"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const b64 = fs.readFileSync(p).toString("base64");
+        cachedLogoDataUri = `data:image/jpeg;base64,${b64}`;
+        return cachedLogoDataUri;
+      }
+    } catch (_) {
+      // try next candidate
+    }
+  }
+  cachedLogoDataUri = "";
+  return cachedLogoDataUri;
+}
 const { getOwnScope, ids: ownIds, canSeeQuote, canHqApprove } = require("../utils/ownScope");
 
 // Quotes a customer may view through a tokenised proposal link. Before Ops approval the copy is
@@ -3045,13 +3070,51 @@ exports.getSharePDF = async (req, res) => {
 
       const formatPdfFabricName = (fabric) => {
         if (!fabric) return "Custom Fabric";
-        const parts = [
-          fabric.brand_name,
-          fabric.name || fabric.fabric_name || fabric.article_code,
-          fabric.colour || fabric.shade,
-          fabric.width ? `(${fabric.width})` : "",
+        if (typeof fabric === "string") return fabric.trim() || "Custom Fabric";
+
+        const brand = (fabric.brand_name || fabric.brand || "").toString().trim();
+        const quality = (fabric.quality || fabric.quality_name || "").toString().trim();
+        const shade = (fabric.shade || fabric.colour || fabric.color || "").toString().trim();
+
+        const qualityIncludesBrand =
+          brand && quality && quality.toLowerCase().startsWith(brand.toLowerCase());
+        const bqsParts = [
+          qualityIncludesBrand ? "" : brand,
+          quality,
+          shade && (!quality || !quality.toLowerCase().includes(shade.toLowerCase())) ? shade : "",
         ].filter(Boolean);
-        return parts.length > 0 ? parts.join(" ") : "Custom Fabric";
+
+        let baseText = bqsParts.join(" ").trim();
+        if (!baseText) {
+          baseText = (fabric.name || fabric.fabric_name || fabric.item_name || fabric.article_code || "Custom Fabric")
+            .toString()
+            .trim();
+          const m = baseText.match(/^(.*?)\s*\(([^)]+)\)$/);
+          if (m) {
+            baseText = m[1].trim();
+            const rawW = m[2].trim();
+            const cleanW = rawW.endsWith('"') ? rawW : `${rawW}"`;
+            if (baseText.includes(" - ")) {
+              const segs = baseText.split(" - ").map((s) => s.trim()).filter(Boolean);
+              if (segs.length >= 2) baseText = segs.slice(1).join(" ");
+            }
+            return `${baseText} (${cleanW})`;
+          }
+          if (baseText.includes(" - ")) {
+            const segs = baseText.split(" - ").map((s) => s.trim()).filter(Boolean);
+            if (segs.length >= 2) baseText = segs.slice(1).join(" ");
+          }
+        }
+
+        const rawWidth =
+          fabric.width !== null && fabric.width !== undefined ? String(fabric.width).trim() : "";
+        if (rawWidth) {
+          const cleanWidth = rawWidth.endsWith('"') ? rawWidth : `${rawWidth}"`;
+          if (!baseText.includes(`(${cleanWidth})`) && !baseText.includes(`(${rawWidth})`)) {
+            return `${baseText} (${cleanWidth})`;
+          }
+        }
+        return baseText || "Custom Fabric";
       };
 
       const fmtINR = (val) =>
@@ -3264,12 +3327,16 @@ exports.getSharePDF = async (req, res) => {
 
               const persons = deptMeta ? Number(deptMeta.persons || 0) : 0;
               const sets = deptMeta ? Number(deptMeta.sets || 0) : 0;
-              const showDivisionHeader = Boolean(divisionName) || persons > 0;
-              const divisionLabel = divisionName
-                ? `Division: ${divisionName}`
-                : "Main Division";
+              const isDuplicateDivision =
+                !divisionName ||
+                divisionName.trim().toLowerCase() === cleanDeptName.trim().toLowerCase() ||
+                divisionName.trim().toLowerCase() === "main";
+              const showDivisionHeader = !isDuplicateDivision || persons > 0;
+              const divisionLabel = !isDuplicateDivision ? `Division: ${divisionName}` : "";
               const deptHeader = showDivisionHeader
-                ? (persons > 0 ? `${divisionLabel} (${persons} Persons × ${sets} Sets)` : divisionLabel)
+                ? persons > 0
+                  ? [divisionLabel, `(${persons} Persons × ${sets} Sets)`].filter(Boolean).join(" ")
+                  : divisionLabel
                 : "";
 
               const productLine = `${pTypeName}`;
@@ -3303,7 +3370,11 @@ exports.getSharePDF = async (req, res) => {
               const selectedSize = item.size_breakdown?.selected_size || item.selected_size;
               const sizeLine = selectedSize ? `<div class="text-gray-500 text-[10px] font-semibold mt-0.5">Size: <span class="font-bold text-gray-800">${selectedSize}</span></div>` : "";
               const itemDesc = (item.description || item.size_breakdown?.description || "").trim();
-              const descLine = itemDesc ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${itemDesc}</div>` : "";
+              const isDuplicateDesc =
+                !itemDesc || itemDesc.toLowerCase() === pTypeName.trim().toLowerCase();
+              const descLine = !isDuplicateDesc
+                ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${itemDesc}</div>`
+                : "";
 
               const itemDetailsHtml = `
                                 <div class="py-0.5 text-left">
@@ -3352,7 +3423,11 @@ exports.getSharePDF = async (req, res) => {
             const selectedSize = item.size_breakdown?.selected_size || item.selected_size;
             const sizeLine = selectedSize ? `<div class="text-gray-500 text-[10px] font-semibold mt-0.5">Size: <span class="font-bold text-gray-800">${selectedSize}</span></div>` : "";
             const itemDesc = (item.description || item.size_breakdown?.description || "").trim();
-            const descLine = itemDesc ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${itemDesc}</div>` : "";
+            const isDuplicateDesc =
+              !itemDesc || itemDesc.toLowerCase() === pTypeName.trim().toLowerCase();
+            const descLine = !isDuplicateDesc
+              ? `<div class="text-gray-500 text-[10px] font-medium mt-0.5">${itemDesc}</div>`
+              : "";
 
             const itemDetailsHtml = `
               <div class="py-0.5 text-left">
@@ -3417,10 +3492,12 @@ exports.getSharePDF = async (req, res) => {
         `;
       }
 
-      // Extra Charges table (if present)
+      // Extra Charges table (if present and non-zero)
       let extraChargesHtml = "";
-      const extraCharges = quote.metrics_summary?.extra_charges;
-      if (Array.isArray(extraCharges) && extraCharges.length > 0) {
+      const extraCharges = Array.isArray(quote.metrics_summary?.extra_charges)
+        ? quote.metrics_summary.extra_charges.filter((ec) => Number(ec.amount || ec.total || 0) > 0)
+        : [];
+      if (extraCharges.length > 0) {
         const ecRows = extraCharges
           .map((ec) => {
             const amt = Number(ec.amount || ec.total || 0);
@@ -3448,19 +3525,19 @@ exports.getSharePDF = async (req, res) => {
         quote.is_tax_inclusive ?? quote.metrics_summary?.is_tax_inclusive,
       );
 
+      const logoDataUri = getCompanyLogoDataUri();
+      const logoMarkup = logoDataUri
+        ? `<img src="${logoDataUri}" alt="${companySettings.company_name}" style="height: 44px; width: auto; object-fit: contain; border-radius: 8px;" />`
+        : `<div class="w-10 h-10 rounded-xl bg-[#C82A2B] flex items-center justify-center text-white font-black text-lg">F</div>`;
+
       const compiledHtml = `
           <div class="mx-auto relative bg-white print-container">
 
             <!-- LETTERHEAD BRANDING -->
-            <div class="avoid-break flex justify-between items-start border-b-2 border-gray-100 pb-6 gap-4">
+            <div class="avoid-break flex justify-between items-start border-b-2 border-gray-100 pb-4 gap-4">
               <div>
                 <div class="flex items-center gap-2.5">
-                  <!-- SVG Gradient Logo -->
-                  <div class="w-10 h-10 rounded-2xl bg-gradient-to-tr from-[#9E1B1D] to-[#C82A2B] flex items-center justify-center text-white shadow-md">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="3" stroke="currentColor" class="w-5 h-5">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M15.59 14.37a6 6 0 0 1-5.84 7.38v-4.8m5.84-2.58a14.98 14.98 0 0 0 6.16-12.12A14.98 14.98 0 0 0 9.61 3.51a6 6 0 0 1 5.98 10.86Z" />
-                    </svg>
-                  </div>
+                  ${logoMarkup}
                    <span class="text-xl font-black italic tracking-tighter text-zinc-900 font-outfit">${companySettings.company_name.toUpperCase()}</span>
                 </div>
                 <p class="text-[9px] font-black uppercase tracking-[0.2em] text-[#C82A2B] mt-1.5 pl-0.5">Corporate Apparel & Sizing Specialists</p>
@@ -3477,7 +3554,7 @@ exports.getSharePDF = async (req, res) => {
             </div>
 
             <!-- CLIENT & TARGET INFO -->
-            <div class="avoid-break grid grid-cols-2 gap-6 py-5 border-b border-gray-100 text-xs">
+            <div class="avoid-break grid grid-cols-2 gap-6 py-4 border-b border-gray-100 text-xs">
               <div>
                 <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest">Prepared For</p>
                 <p class="text-sm font-black text-gray-800 mt-1">${quote.organizations?.name || "Customer"}</p>
@@ -3503,7 +3580,7 @@ exports.getSharePDF = async (req, res) => {
             }
 
             <!-- SPECIFICATIONS TABLE -->
-            <div class="${quote.metrics_summary?.cover_letter ? 'page-break-before ' : ''}py-6" ${quote.metrics_summary?.cover_letter ? 'style="page-break-before: always; break-before: page;"' : ''}>
+            <div class="${quote.metrics_summary?.cover_letter ? 'page-break-before ' : ''}py-4" ${quote.metrics_summary?.cover_letter ? 'style="page-break-before: always; break-before: page;"' : ''}>
               <p class="avoid-break text-[9px] font-black text-gray-400 uppercase tracking-widest mb-3">Quotation Product Specifications</p>
               <div class="border border-gray-150 rounded-2xl overflow-hidden shadow-sm">
                 <table class="w-full text-left border-collapse" style="width: 100%;">
@@ -3576,15 +3653,15 @@ exports.getSharePDF = async (req, res) => {
             }
 
             <!-- SIGNATURES BLOCK -->
-            <div class="avoid-break grid grid-cols-2 gap-12 mt-10 pt-6 border-t border-gray-100 text-xs">
-              <div class="space-y-12">
+            <div class="avoid-break grid grid-cols-2 gap-12 mt-6 pt-4 border-t border-gray-100 text-xs">
+              <div class="space-y-8">
                 <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest">Authorized By</p>
                 <div class="border-t border-gray-200 pt-3">
                   <p class="font-black text-gray-800">Forma Apparels Representative</p>
                   <p class="text-gray-400 text-[10px] font-medium mt-0.5">Title: Operations Desk Manager</p>
                 </div>
               </div>
-              <div class="space-y-12 text-right">
+              <div class="space-y-8 text-right">
                 <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest">Accepted By</p>
                 <div class="border-t border-gray-200 pt-3">
                   <p class="font-black text-gray-800">Client Signatory Authority</p>
@@ -4945,7 +5022,7 @@ exports.sendProposalEmail = async (req, res) => {
       sent_by_name: sentBy,
     });
     // Final send: Ops Approved -> Pending Customer Approval (re-sends keep the current status)
-    const nextStatus = !isDraft && quote.status === "Ops Approved" ? "Pending Customer Approval" : quote.status;
+    const nextStatus = !isDraft && (quote.status === "BM Approved" || quote.status === "Ops Approved") ? "Pending Customer Approval" : quote.status;
     const draftShares = Array.isArray(ms.draft_shares) ? ms.draft_shares : [];
     await supabase
       .from("quotations")

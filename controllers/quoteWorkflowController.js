@@ -18,8 +18,8 @@ function canOpsApprove(user) {
 }
 
 // Statuses before the quote is cleared for the customer (shared copies carry a NOT APPROVED watermark)
-const PRE_APPROVAL_STATUSES = ['Draft', 'Pending Branch Approval', 'BM Approved', 'Pending Ops Approval'];
-const FINAL_SEND_STATUSES = ['Ops Approved', 'Pending Customer Approval'];
+const PRE_APPROVAL_STATUSES = ['Draft', 'Pending Branch Approval'];
+const FINAL_SEND_STATUSES = ['BM Approved', 'Ops Approved', 'Pending Customer Approval'];
 
 async function loadQuote(id) {
   const { data, error } = await supabase
@@ -163,7 +163,7 @@ exports.markSent = async (req, res) => {
     if (!FINAL_SEND_STATUSES.includes(quote.status)) {
       return res.status(400).json({ error: `Only Ops-approved quotations can be sent to the customer (status: ${quote.status || 'Draft'}).` });
     }
-    const nextStatus = quote.status === 'Ops Approved' ? 'Pending Customer Approval' : quote.status;
+    const nextStatus = (quote.status === 'BM Approved' || quote.status === 'Ops Approved') ? 'Pending Customer Approval' : quote.status;
     const updated = await setStatus(quote, nextStatus, {
       sent_to_customer: true, sent_to_customer_at: ms.sent_to_customer_at || now, sent_to_customer_by_name: ms.sent_to_customer_by_name || by.name,
       customer_sends: [...(ms.customer_sends || []), entry],

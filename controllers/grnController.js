@@ -2,6 +2,7 @@ const supabase = require('../config/supabase');
 const { ensureStockRecord } = require('../services/inventoryService');
 const { isColumnError } = require('../utils/columnsExcept');
 const { parseAndFormatRackSlot } = require('../utils/rackSlot');
+const { assertWarehouseBranch, getHqWarehouseBranchId } = require('../utils/branchAccess');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
@@ -272,10 +273,15 @@ exports.create = async (req, res) => {
       items,
     } = req.body;
 
-    if (!branch_id) {
+    const effectiveBranchId = branch_id ? Number(branch_id) : await getHqWarehouseBranchId();
+    if (!effectiveBranchId) {
       return res.status(400).json({
         error: 'Receiving Branch is required.',
       });
+    }
+    const whCheck = await assertWarehouseBranch(effectiveBranchId);
+    if (!whCheck.ok) {
+      return res.status(400).json({ error: whCheck.error });
     }
 
     const finErr = validateNonNegativeFinancials(req.body);
@@ -298,7 +304,7 @@ exports.create = async (req, res) => {
       .insert([
         {
           grn_number: grnNumber,
-          branch_id: Number(branch_id),
+          branch_id: Number(effectiveBranchId),
           vendor_id: vendor_id ? Number(vendor_id) : null,
           vendor_name: vendor_name ? String(vendor_name).trim() : null,
           vendor_invoice_no: vendor_invoice_no ? String(vendor_invoice_no).trim() : null,
@@ -830,6 +836,49 @@ exports.approve = async (req, res) => {
           unit: item.uom || 'units',
           updated_at: new Date().toISOString(),
         });
+      }
+
+      // Sync to 3-Tier Open Stock (inventory_balances)
+      try {
+        const tierType = item.item_type === 'accessory' ? 'product' : item.item_type;
+        let balQ = supabase
+          .from('inventory_balances')
+          .select('*')
+          .eq('branch_id', existing.branch_id)
+          .eq('item_type', tierType)
+          .eq('size', effSize || '');
+        if (tierType === 'fabric') balQ = balQ.eq('fabric_id', Number(item.item_id));
+        else if (tierType === 'trim') balQ = balQ.eq('trim_id', Number(item.item_id));
+        else balQ = balQ.eq('product_id', Number(item.item_id));
+
+        const { data: existingTierBal } = await balQ.maybeSingle();
+        const itemRate = parseFloat(item.unit_rate || item.rate || 0) || 0;
+        if (existingTierBal) {
+          await supabase
+            .from('inventory_balances')
+            .update({
+              open_qty: round3(parseFloat(existingTierBal.open_qty || 0) + addQty),
+              unit_price: itemRate > 0 ? itemRate : existingTierBal.unit_price,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', existingTierBal.id);
+        } else {
+          await supabase.from('inventory_balances').insert([{
+            branch_id: existing.branch_id,
+            item_type: tierType,
+            product_id: tierType === 'product' ? Number(item.item_id) : null,
+            fabric_id: tierType === 'fabric' ? Number(item.item_id) : null,
+            trim_id: tierType === 'trim' ? Number(item.item_id) : null,
+            item_name: item.item_name,
+            size: effSize || '',
+            open_qty: addQty,
+            reserved_qty: 0,
+            committed_qty: 0,
+            unit_price: itemRate,
+          }]);
+        }
+      } catch (tierErr) {
+        console.warn('[GRN] inventory_balances Open Stock sync warning:', tierErr.message);
       }
 
       // Global catalog stock

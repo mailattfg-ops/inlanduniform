@@ -26,6 +26,7 @@ router.post('/heads', allowAccountsWrite, accountsController.createHead);
 router.put('/heads/:id', allowAccountsWrite, accountsController.updateHead);
 router.delete('/heads/:id', allowAccountsWrite, accountsController.deleteHead);
 router.get('/heads/:id/ledger', allowAccountsRead, accountsController.getHeadLedger);
+router.get('/ledger', allowAccountsRead, accountsController.getAggregateLedger);
 
 // Journal Entries
 router.get('/journals', allowAccountsRead, accountsController.listJournals);

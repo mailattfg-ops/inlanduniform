@@ -256,7 +256,7 @@ exports.getHeadLedger = async (req, res) => {
     if (hErr || !head) return res.status(404).json({ error: 'Account head not found.' });
 
     let effectiveOpeningBal = Number(head.opening_balance || 0);
-    let effectiveOpeningType = head.opening_balance_type;
+    let effectiveOpeningType = head.opening_balance_type || head.normal_balance;
     if (branchId) {
       try {
         const { data: bBal } = await supabase
@@ -266,9 +266,32 @@ exports.getHeadLedger = async (req, res) => {
           .eq('branch_id', branchId)
           .maybeSingle();
         effectiveOpeningBal = bBal ? Number(bBal.opening_balance || 0) : 0;
-        effectiveOpeningType = bBal ? bBal.opening_balance_type : head.normal_balance;
+        effectiveOpeningType = bBal ? (bBal.opening_balance_type || head.normal_balance) : head.normal_balance;
       } catch (_) {}
     }
+
+    // Signed opening balance: positive = DEBIT, negative = CREDIT
+    let signedOpening = effectiveOpeningType === 'CREDIT' ? -effectiveOpeningBal : effectiveOpeningBal;
+
+    // If from_date is provided, fold all transactions strictly before from_date into Opening Balance
+    if (from_date) {
+      let priorQ = supabase
+        .from('journal_entry_lines')
+        .select('debit, credit, journal_entries!inner(date, branch_id)')
+        .or(`account_head_id.eq.${head.id},account.ilike.${head.name}`)
+        .lt('journal_entries.date', from_date);
+      if (branchId) priorQ = priorQ.eq('journal_entries.branch_id', Number(branchId));
+      const { data: priorLines, error: pErr } = await priorQ;
+      if (pErr) throw pErr;
+      for (const pl of priorLines || []) {
+        signedOpening = round2(signedOpening + round2(pl.debit) - round2(pl.credit));
+      }
+    }
+
+    const openingBalOut = round2(Math.abs(signedOpening));
+    const openingTypeOut = signedOpening === 0
+      ? (effectiveOpeningType || head.normal_balance || 'DEBIT')
+      : (signedOpening < 0 ? 'CREDIT' : 'DEBIT');
 
     let q = supabase
       .from('journal_entry_lines')
@@ -285,19 +308,27 @@ exports.getHeadLedger = async (req, res) => {
     const { data: lines, error: lErr } = await q;
     if (lErr) throw lErr;
 
-    let running = effectiveOpeningBal;
-    if (effectiveOpeningType !== head.normal_balance) {
-      running = -running;
-    }
+    let running = head.normal_balance === 'CREDIT' ? -signedOpening : signedOpening;
+    let totalDebit = 0;
+    let totalCredit = 0;
 
-    const sorted = (lines || []).sort((a, b) =>
-      String(a.journal_entries?.date || '').localeCompare(String(b.journal_entries?.date || ''))
-    );
+    const sorted = (lines || []).sort((a, b) => {
+      const cmp = String(a.journal_entries?.date || '').localeCompare(String(b.journal_entries?.date || ''));
+      return cmp !== 0 ? cmp : Number(a.id) - Number(b.id);
+    });
 
     const entries = sorted.map((ln) => {
       const dr = round2(ln.debit);
       const cr = round2(ln.credit);
+      totalDebit = round2(totalDebit + dr);
+      totalCredit = round2(totalCredit + cr);
       running = head.normal_balance === 'CREDIT' ? round2(running + cr - dr) : round2(running + dr - cr);
+      const runningType =
+        running >= 0
+          ? head.normal_balance
+          : head.normal_balance === 'CREDIT'
+            ? 'DEBIT'
+            : 'CREDIT';
       return {
         id: ln.id,
         date: ln.journal_entries?.date,
@@ -305,19 +336,173 @@ exports.getHeadLedger = async (req, res) => {
         reference_no: ln.journal_entries?.reference_no,
         source_type: ln.journal_entries?.source_type || 'Manual',
         title: ln.journal_entries?.title,
+        account_name: head.name,
+        account_code: head.code,
         contact: ln.contact,
         description: ln.description,
         debit: dr,
         credit: cr,
         running_balance: running,
+        running_type: runningType,
+      };
+    });
+
+    const closingType =
+      running >= 0
+        ? head.normal_balance
+        : head.normal_balance === 'CREDIT'
+          ? 'DEBIT'
+          : 'CREDIT';
+
+    res.json({
+      account: head,
+      opening_balance: openingBalOut,
+      opening_balance_type: openingTypeOut,
+      total_debit: totalDebit,
+      total_credit: totalCredit,
+      closing_balance: round2(Math.abs(running)),
+      closing_balance_type: closingType,
+      entries,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getAggregateLedger = async (req, res) => {
+  try {
+    const { head_ids, label, from_date, to_date } = req.query;
+    const { branchId } = await resolveEffectiveBranchId(req, req.query.branch_id);
+
+    const ids = String(head_ids || '')
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 0);
+
+    if (ids.length === 0) {
+      return res.json({
+        account: { name: label || 'Selected Accounts', code: 'GROUP', account_group: 'Aggregate Ledger' },
+        is_aggregate: true,
+        opening_balance: 0,
+        opening_balance_type: 'DEBIT',
+        total_debit: 0,
+        total_credit: 0,
+        closing_balance: 0,
+        closing_balance_type: 'DEBIT',
+        entries: [],
+      });
+    }
+
+    const { data: heads, error: hErr } = await supabase
+      .from('account_heads')
+      .select('*')
+      .in('id', ids);
+    if (hErr) throw hErr;
+
+    const headMap = new Map((heads || []).map((h) => [Number(h.id), h]));
+    const branchBalMap = new Map();
+    if (branchId) {
+      try {
+        const { data: bBals } = await supabase
+          .from('account_head_branch_balances')
+          .select('account_head_id, opening_balance, opening_balance_type')
+          .in('account_head_id', ids)
+          .eq('branch_id', branchId);
+        for (const b of bBals || []) {
+          branchBalMap.set(Number(b.account_head_id), b);
+        }
+      } catch (_) {}
+    }
+
+    let signedOpening = 0;
+    for (const h of heads || []) {
+      let bal = Number(h.opening_balance || 0);
+      let bType = h.opening_balance_type || h.normal_balance || 'DEBIT';
+      if (branchId) {
+        const bBal = branchBalMap.get(Number(h.id));
+        bal = bBal ? Number(bBal.opening_balance || 0) : 0;
+        bType = bBal ? (bBal.opening_balance_type || h.normal_balance || 'DEBIT') : (h.normal_balance || 'DEBIT');
+      }
+      signedOpening = round2(signedOpening + (bType === 'CREDIT' ? -bal : bal));
+    }
+
+    if (from_date) {
+      let priorQ = supabase
+        .from('journal_entry_lines')
+        .select('debit, credit, journal_entries!inner(date, branch_id)')
+        .in('account_head_id', ids)
+        .lt('journal_entries.date', from_date);
+      if (branchId) priorQ = priorQ.eq('journal_entries.branch_id', Number(branchId));
+      const { data: priorLines, error: pErr } = await priorQ;
+      if (pErr) throw pErr;
+      for (const pl of priorLines || []) {
+        signedOpening = round2(signedOpening + round2(pl.debit) - round2(pl.credit));
+      }
+    }
+
+    const openingBalOut = round2(Math.abs(signedOpening));
+    const openingTypeOut = signedOpening < 0 ? 'CREDIT' : 'DEBIT';
+
+    let q = supabase
+      .from('journal_entry_lines')
+      .select('*, journal_entries!inner(id, journal_no, date, title, reference_no, source_type, branch_id, notes)')
+      .in('account_head_id', ids)
+      .order('id', { ascending: true });
+
+    if (branchId) q = q.eq('journal_entries.branch_id', Number(branchId));
+    if (from_date) q = q.gte('journal_entries.date', from_date);
+    if (to_date) q = q.lte('journal_entries.date', to_date);
+
+    const { data: lines, error: lErr } = await q;
+    if (lErr) throw lErr;
+
+    const sorted = (lines || []).sort((a, b) => {
+      const cmp = String(a.journal_entries?.date || '').localeCompare(String(b.journal_entries?.date || ''));
+      return cmp !== 0 ? cmp : Number(a.id) - Number(b.id);
+    });
+
+    let signedRunning = signedOpening;
+    let totalDebit = 0;
+    let totalCredit = 0;
+
+    const entries = sorted.map((ln) => {
+      const dr = round2(ln.debit);
+      const cr = round2(ln.credit);
+      totalDebit = round2(totalDebit + dr);
+      totalCredit = round2(totalCredit + cr);
+      signedRunning = round2(signedRunning + dr - cr);
+      const h = headMap.get(Number(ln.account_head_id));
+      return {
+        id: ln.id,
+        date: ln.journal_entries?.date,
+        journal_no: ln.journal_entries?.journal_no,
+        reference_no: ln.journal_entries?.reference_no,
+        source_type: ln.journal_entries?.source_type || 'Manual',
+        title: ln.journal_entries?.title,
+        account_name: h?.name || ln.account || '',
+        account_code: h?.code || '',
+        contact: ln.contact,
+        description: ln.description,
+        debit: dr,
+        credit: cr,
+        running_balance: round2(Math.abs(signedRunning)),
+        running_type: signedRunning < 0 ? 'CREDIT' : 'DEBIT',
       };
     });
 
     res.json({
-      account: head,
-      opening_balance: Number(head.opening_balance || 0),
-      opening_balance_type: head.opening_balance_type,
-      closing_balance: running,
+      account: {
+        name: label || 'Account Group',
+        code: `${ids.length} Accounts`,
+        account_group: 'Aggregate Ledger',
+      },
+      is_aggregate: true,
+      opening_balance: openingBalOut,
+      opening_balance_type: openingTypeOut,
+      total_debit: totalDebit,
+      total_credit: totalCredit,
+      closing_balance: round2(Math.abs(signedRunning)),
+      closing_balance_type: signedRunning < 0 ? 'CREDIT' : 'DEBIT',
       entries,
     });
   } catch (err) {

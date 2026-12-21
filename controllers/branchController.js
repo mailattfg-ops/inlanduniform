@@ -1,5 +1,6 @@
 const supabase = require('../config/supabase');
 const { logAction } = require('../utils/logger');
+const { isFactoryUnit } = require('../utils/branchAccess');
 
 // Helper to check if logged in user is global admin
 const isGlobalAdmin = (user) => {
@@ -24,6 +25,14 @@ exports.listBranches = async (req, res) => {
         const { data, error } = await query.order('created_at', { ascending: true });
         if (error) throw error;
 
+        const includeFactories = req.query?.include_factories === 'true';
+        const onlyFactories = req.query?.only_factories === 'true';
+        const filteredData = (data || []).filter((b) => {
+            if (onlyFactories) return isFactoryUnit(b);
+            if (!includeFactories) return !isFactoryUnit(b);
+            return true;
+        });
+
         // Enrich with employee counts if branch_id exists
         try {
             const { data: empData } = await supabase.from('employees').select('branch_id');
@@ -32,7 +41,7 @@ exports.listBranches = async (req, res) => {
                 empData.forEach(e => {
                     if (e.branch_id) countMap[e.branch_id] = (countMap[e.branch_id] || 0) + 1;
                 });
-                const enriched = (data || []).map(b => ({
+                const enriched = filteredData.map(b => ({
                     ...b,
                     employee_count: countMap[b.id] || 0
                 }));
@@ -42,7 +51,7 @@ exports.listBranches = async (req, res) => {
             // If branch_id column not yet present, return data as is
         }
 
-        res.json(data || []);
+        res.json(filteredData);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

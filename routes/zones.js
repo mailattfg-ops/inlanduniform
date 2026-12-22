@@ -6,6 +6,7 @@ const { authMiddleware, checkPermission } = require('../middleware/authMiddlewar
 // Public/authenticated zones listing
 router.get('/', zoneController.listZones);
 router.post('/', authMiddleware, zoneController.createZone);
+router.put('/reorder', authMiddleware, zoneController.reorderZones);
 router.put('/:id', authMiddleware, zoneController.updateZone);
 router.delete('/:id', authMiddleware, zoneController.deleteZone);
 

@@ -20,6 +20,9 @@ router.get(
 router.get("/:id/packing-manifest", authMiddleware, orderController.getPackingManifest);
 router.put("/:id/packing-manifest", authMiddleware, orderController.savePackingManifest);
 
+// Create Proforma Invoice from Sales Order (commits stock)
+router.post("/:id/create-proforma", authMiddleware, orderController.createProformaFromOrder);
+
 // Get single order details
 router.get("/:id", authMiddleware, orderController.getOrderDetails);
 

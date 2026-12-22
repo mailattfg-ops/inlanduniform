@@ -225,6 +225,12 @@ exports.createInvoice = async (req, res) => {
             ? totalAmount
             : parseFloat(paid_amount || 0);
 
+        // Validate & deduct Open Stock if this is an In-Stock Counter Sale / Phone Stock Tax Invoice
+        if (!isProforma && req.body.deduct_open_stock) {
+            const stockTierController = require('./stockTierController');
+            await stockTierController.deductOpenStockForDirectSale(targetBranch, items);
+        }
+
         // Prepare invoice insert payload targeting verified DB columns
         let currentPayload = {
             invoice_number: invoice_no,
@@ -1150,5 +1156,103 @@ exports.convertProformaToTaxInvoice = async (req, res) => {
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
+};
+
+/**
+ * Internal helper: Automatically (or on-demand from SO) create a Proforma Invoice for a Sales Order
+ * and move its stock into COMMITTED. Idempotent per order_id.
+ */
+exports.createProformaFromOrderInternal = async (orderId, user = null) => {
+    const safeOrderId = parseInt(orderId, 10);
+    if (!safeOrderId) throw new Error('Invalid order ID.');
+
+    // Check if an automated/SO-linked proforma already exists for this Sales Order
+    const { data: existingPf } = await supabase
+        .from('invoices')
+        .select('*, invoice_items(*), organizations(*)')
+        .eq('order_id', safeOrderId)
+        .eq('sale_type', 'proforma')
+        .maybeSingle();
+
+    const stockTierController = require('./stockTierController');
+    if (existingPf) {
+        await stockTierController.commitOrderStockInternal(
+            safeOrderId,
+            existingPf.invoice_number,
+            existingPf.branch_id,
+            user?.fullName || user?.id || 'System'
+        );
+        return { proforma: existingPf, created: false };
+    }
+
+    const { data: order, error: ordErr } = await supabase
+        .from('orders')
+        .select('*, quotations(*, organizations(*), quotation_items(*))')
+        .eq('id', safeOrderId)
+        .single();
+    if (ordErr || !order) throw new Error('Sales Order not found.');
+
+    const quote = order.quotations;
+    const targetBranch = order.branch_id || quote?.branch_id || user?.branchId || 1;
+    const proformaNo = await generateNextDocumentNumber(supabase, {
+        prefix: 'PR',
+        table: 'invoices',
+        column: 'invoice_number',
+        branch: targetBranch,
+        date: new Date(),
+    });
+
+    const quoteItems = Array.isArray(quote?.quotation_items) ? quote.quotation_items : [];
+    const totalAmount = parseFloat(quote?.final_quote_value || 0);
+    const subtotal = parseFloat(quote?.subtotal_amount || totalAmount || 0);
+    const taxAmount = parseFloat(quote?.tax_amount || Math.max(0, totalAmount - subtotal) || 0);
+    const invDateStr = new Date().toISOString().split('T')[0];
+    const dueDateStr = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
+
+    const { data: createdPf, error: pfErr } = await supabase
+        .from('invoices')
+        .insert([{
+            invoice_number: proformaNo,
+            order_id: safeOrderId,
+            organization_id: quote?.organization_id || null,
+            branch_id: targetBranch,
+            customer_name: quote?.organizations?.name || 'Client',
+            sale_type: 'proforma',
+            status: 'Active PI',
+            subtotal,
+            tax_amount: taxAmount,
+            total_amount: totalAmount,
+            is_tax_inclusive: Boolean(quote?.is_tax_inclusive),
+            invoice_date: invDateStr,
+            due_date: dueDateStr,
+            notes: `Auto-generated from Sales Order ${order.order_no}`,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+        }])
+        .select()
+        .single();
+    if (pfErr) throw pfErr;
+
+    if (quoteItems.length > 0) {
+        const itemRows = quoteItems.map((it) => ({
+            invoice_id: createdPf.id,
+            description: it.item_name || it.description || 'Garment Item',
+            art_number: it.art_number || null,
+            hsn_code: it.hsn_code || null,
+            quantity: Number(it.quantity || 1),
+            unit_price: Number(it.unit_price || 0),
+            total_price: Number(it.total_price ?? Number(it.quantity || 1) * Number(it.unit_price || 0)),
+        }));
+        await supabase.from('invoice_items').insert(itemRows);
+    }
+
+    await stockTierController.commitOrderStockInternal(
+        safeOrderId,
+        proformaNo,
+        targetBranch,
+        user?.fullName || user?.id || 'System'
+    );
+
+    return { proforma: createdPf, created: true };
 };
 

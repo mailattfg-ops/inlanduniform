@@ -8,7 +8,7 @@ exports.listZones = async (req, res) => {
     const { branch_id, is_active } = req.query;
     let query = supabase
       .from('zones')
-      .select('id, name, code, branch_id, description, is_active, created_at, updated_at, branches(id, name, code)');
+      .select('*, branches(id, name, code)');
 
     if (branch_id && branch_id !== 'ALL') {
       query = query.eq('branch_id', branch_id);
@@ -40,7 +40,14 @@ exports.listZones = async (req, res) => {
       throw error;
     }
 
-    res.json(data || []);
+    const sorted = (data || []).sort((a, b) => {
+      const ao = a.sort_order !== undefined && a.sort_order !== null && Number(a.sort_order) > 0 ? Number(a.sort_order) : 999999;
+      const bo = b.sort_order !== undefined && b.sort_order !== null && Number(b.sort_order) > 0 ? Number(b.sort_order) : 999999;
+      if (ao !== bo) return ao - bo;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+
+    res.json(sorted);
   } catch (err) {
     console.error('Error fetching zones:', err);
     res.status(500).json({ error: err.message });
@@ -84,7 +91,7 @@ exports.createZone = async (req, res) => {
 exports.updateZone = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, code, branch_id, description, is_active } = req.body;
+    const { name, code, branch_id, description, is_active, sort_order } = req.body;
 
     const payload = {
       updated_at: new Date().toISOString()
@@ -94,6 +101,7 @@ exports.updateZone = async (req, res) => {
     if (branch_id !== undefined) payload.branch_id = parseInt(branch_id, 10);
     if (description !== undefined) payload.description = description ? description.trim() : null;
     if (is_active !== undefined) payload.is_active = Boolean(is_active);
+    if (sort_order !== undefined) payload.sort_order = Number(sort_order);
 
     const { data, error } = await supabase
       .from('zones')
@@ -106,6 +114,34 @@ exports.updateZone = async (req, res) => {
     res.json(data);
   } catch (err) {
     console.error('Error updating zone:', err);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// 3.5 Reorder Zones
+exports.reorderZones = async (req, res) => {
+  try {
+    const { ordered_ids } = req.body || {};
+    if (!Array.isArray(ordered_ids) || ordered_ids.length === 0) {
+      return res.status(400).json({ error: 'ordered_ids array is required.' });
+    }
+    const now = new Date().toISOString();
+    for (let i = 0; i < ordered_ids.length; i++) {
+      const zId = Number(ordered_ids[i]);
+      if (!Number.isFinite(zId)) continue;
+      const { error } = await supabase
+        .from('zones')
+        .update({ sort_order: i + 1, updated_at: now })
+        .eq('id', zId);
+      if (error) {
+        if (error.message && error.message.toLowerCase().includes('sort_order')) {
+          return res.status(400).json({ error: 'Please run migration 20261222_branch_zone_sort_order.sql to enable zone ordering.' });
+        }
+        throw error;
+      }
+    }
+    res.json({ success: true });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 };

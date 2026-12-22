@@ -1084,6 +1084,7 @@ exports.getOrganizationDetails = async (req, res) => {
       success: true,
       organization: orgData,
       departments: enrichedDepartments,
+      entities: members || [],
       measurements: {
         total: members ? members.length : 0,
         completed,

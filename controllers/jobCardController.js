@@ -2580,6 +2580,21 @@ exports.createSubJobCard = async (req, res) => {
       .update({ status: "In Production" })
       .eq("id", job_card_id);
 
+    // Auto-create Proforma Invoice & commit stock when production starts
+    try {
+      const { data: parentJc } = await supabase
+        .from("job_cards")
+        .select("order_id")
+        .eq("id", job_card_id)
+        .maybeSingle();
+      if (parentJc?.order_id) {
+        const invoiceController = require("./invoiceController");
+        await invoiceController.createProformaFromOrderInternal(parentJc.order_id, req.user);
+      }
+    } catch (pfErr) {
+      console.warn("[JobCardController] Auto-proforma on production start warning:", pfErr.message);
+    }
+
     // Log Sub-Job Card creation to activity timeline (PRD M1.7)
     try {
       await supabase.from("record_activity_logs").insert([

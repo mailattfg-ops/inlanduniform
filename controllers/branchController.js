@@ -31,6 +31,11 @@ exports.listBranches = async (req, res) => {
             if (onlyFactories) return isFactoryUnit(b);
             if (!includeFactories) return !isFactoryUnit(b);
             return true;
+        }).sort((a, b) => {
+            const ao = a.sort_order !== undefined && a.sort_order !== null && Number(a.sort_order) > 0 ? Number(a.sort_order) : 999999;
+            const bo = b.sort_order !== undefined && b.sort_order !== null && Number(b.sort_order) > 0 ? Number(b.sort_order) : 999999;
+            if (ao !== bo) return ao - bo;
+            return Number(a.id) - Number(b.id);
         });
 
         // Enrich with employee counts if branch_id exists
@@ -192,20 +197,23 @@ exports.updateBranch = async (req, res) => {
             return res.status(403).json({ error: 'Access denied: You can only update your assigned branch details.' });
         }
 
-        const { name, tier, address, contact_number, email, operational_settings, is_active } = req.body;
+        const { name, tier, address, contact_number, email, operational_settings, is_active, sort_order } = req.body;
+
+        const updatePayload = {
+            name,
+            tier,
+            address,
+            contact_number,
+            email,
+            operational_settings,
+            is_active,
+            updated_at: new Date().toISOString()
+        };
+        if (sort_order !== undefined) updatePayload.sort_order = Number(sort_order);
 
         const { data, error } = await supabase
             .from('branches')
-            .update({
-                name,
-                tier,
-                address,
-                contact_number,
-                email,
-                operational_settings,
-                is_active,
-                updated_at: new Date().toISOString()
-            })
+            .update(updatePayload)
             .eq('id', id)
             .select()
             .single();
@@ -223,6 +231,38 @@ exports.updateBranch = async (req, res) => {
         } catch (logErr) {}
 
         res.json(data);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+exports.reorderBranches = async (req, res) => {
+    try {
+        const isAdmin = isGlobalAdmin(req.user);
+        if (!isAdmin) {
+            return res.status(403).json({ error: 'Only System Administrators can reorder branches.' });
+        }
+        const { ordered_ids } = req.body || {};
+        if (!Array.isArray(ordered_ids) || ordered_ids.length === 0) {
+            return res.status(400).json({ error: 'ordered_ids array is required.' });
+        }
+
+        const now = new Date().toISOString();
+        for (let i = 0; i < ordered_ids.length; i++) {
+            const bId = Number(ordered_ids[i]);
+            if (!Number.isFinite(bId)) continue;
+            const { error } = await supabase
+                .from('branches')
+                .update({ sort_order: i + 1, updated_at: now })
+                .eq('id', bId);
+            if (error) {
+                if (error.message && error.message.toLowerCase().includes('sort_order')) {
+                    return res.status(400).json({ error: 'Please run migration 20261222_branch_zone_sort_order.sql to enable branch ordering.' });
+                }
+                throw error;
+            }
+        }
+        res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -759,6 +799,38 @@ exports.updateTransferStatus = async (req, res) => {
 
         if (error) throw error;
         res.json(data);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+exports.reorderBranches = async (req, res) => {
+    try {
+        const isAdmin = isGlobalAdmin(req.user);
+        if (!isAdmin) {
+            return res.status(403).json({ error: 'Only System Administrators can reorder branches.' });
+        }
+        const { ordered_ids } = req.body || {};
+        if (!Array.isArray(ordered_ids) || ordered_ids.length === 0) {
+            return res.status(400).json({ error: 'ordered_ids array is required.' });
+        }
+
+        const now = new Date().toISOString();
+        for (let i = 0; i < ordered_ids.length; i++) {
+            const bId = Number(ordered_ids[i]);
+            if (!Number.isFinite(bId)) continue;
+            const { error } = await supabase
+                .from('branches')
+                .update({ sort_order: i + 1, updated_at: now })
+                .eq('id', bId);
+            if (error) {
+                if (error.message && error.message.toLowerCase().includes('sort_order')) {
+                    return res.status(400).json({ error: 'Please run migration 20261222_branch_zone_sort_order.sql to enable branch ordering.' });
+                }
+                throw error;
+            }
+        }
+        res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

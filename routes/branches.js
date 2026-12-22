@@ -6,6 +6,7 @@ const { authMiddleware, checkPermission } = require('../middleware/authMiddlewar
 // Branch Outlets Registry
 router.get('/', authMiddleware, branchController.listBranches);
 router.post('/', authMiddleware, checkPermission(['manage_system']), branchController.createBranch);
+router.put('/reorder', authMiddleware, checkPermission(['manage_system']), branchController.reorderBranches);
 router.put('/:id', authMiddleware, checkPermission(['manage_system']), branchController.updateBranch);
 
 // Branch User Accounts & Login Credentials

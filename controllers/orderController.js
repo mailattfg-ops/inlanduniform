@@ -77,21 +77,6 @@ exports.listOrders = async (req, res) => {
     }
 };
 
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
-        res.status(500).json({ error: err.message });
-    }
-};
-
 // 2. Get single order details
 exports.getOrderDetails = async (req, res) => {
     try {
@@ -280,21 +265,6 @@ exports.getOrderDetails = async (req, res) => {
             items: items || []
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-};
-
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
         res.status(500).json({ error: err.message });
     }
 };
@@ -554,21 +524,6 @@ exports.createOrder = async (req, res) => {
     }
 };
 
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
-        res.status(500).json({ error: err.message });
-    }
-};
-
 // 4. Branch Manager submits Sales Order to Corporate HQ
 exports.submitToCorporate = async (req, res) => {
     try {
@@ -656,21 +611,6 @@ exports.submitToCorporate = async (req, res) => {
             order: updatedOrder
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-};
-
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
         res.status(500).json({ error: err.message });
     }
 };
@@ -846,21 +786,6 @@ exports.corporateAction = async (req, res) => {
     }
 };
 
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
-        res.status(500).json({ error: err.message });
-    }
-};
-
 // 5.1 Check Raw Materials (Fabrics & Trims) Feasibility for a Sales Order
 exports.getMaterialFeasibility = async (req, res) => {
     try {
@@ -870,21 +795,6 @@ exports.getMaterialFeasibility = async (req, res) => {
         res.json(feasibility);
     } catch (err) {
         console.error('[orderController:getMaterialFeasibility] Error:', err.message);
-        res.status(500).json({ error: err.message });
-    }
-};
-
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
         res.status(500).json({ error: err.message });
     }
 };
@@ -985,21 +895,6 @@ exports.updateOrderStatus = async (req, res) => {
 
         res.json(updatedOrder);
     } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-};
-
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
         res.status(500).json({ error: err.message });
     }
 };
@@ -1113,21 +1008,6 @@ exports.notifyCustomer = async (req, res) => {
     }
 };
 
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
-        res.status(500).json({ error: err.message });
-    }
-};
-
 // 8. Get Carton & Per-Person Packet Packing Manifest for an Order
 exports.getPackingManifest = async (req, res) => {
     try {
@@ -1199,21 +1079,6 @@ exports.getPackingManifest = async (req, res) => {
         });
     } catch (err) {
         console.error('[OrderController] getPackingManifest error:', err.message);
-        res.status(500).json({ error: err.message });
-    }
-};
-
-// 10. Create Proforma Invoice from a Sales Order (and commit stock)
-exports.createProformaFromOrder = async (req, res) => {
-    try {
-        const safeOrderId = toSafeInt(req.params.id);
-        if (!safeOrderId) return res.status(400).json({ error: 'Invalid Order ID.' });
-
-        const invoiceController = require('./invoiceController');
-        const result = await invoiceController.createProformaFromOrderInternal(safeOrderId, req.user);
-        res.status(result.created ? 201 : 200).json(result);
-    } catch (err) {
-        console.error('[OrderController] createProformaFromOrder error:', err.message);
         res.status(500).json({ error: err.message });
     }
 };

@@ -12,12 +12,15 @@ async function syncExistingInventoryToOpenStock() {
       .select('branch_id, item_type, product_id, fabric_id, trim_id, item_name, size');
     if (exErr) return; // Table not migrated yet
 
-    const existingKeys = new Set(
-      (existingRows || []).map((r) => {
-        const refId = r.fabric_id || r.trim_id || r.product_id || r.item_name || '';
-        return `${r.branch_id}|${r.item_type}|${refId}|${r.size || ''}`;
-      })
-    );
+    const existingKeys = new Set();
+    for (const r of existingRows || []) {
+      const sz = r.size || '';
+      const refId = r.fabric_id || r.trim_id || r.product_id || r.item_name || '';
+      existingKeys.add(`${r.branch_id}|${r.item_type}|${refId}|${sz}`);
+      if (r.item_name) {
+        existingKeys.add(`NAME|${r.branch_id}|${r.item_type}|${String(r.item_name).trim().toLowerCase()}|${sz}`);
+      }
+    }
 
     const hqBranchId = await getHqWarehouseBranchId();
     const { data: allBranches } = await supabase.from('branches').select('*');
@@ -31,18 +34,21 @@ async function syncExistingInventoryToOpenStock() {
       const br = branchMap.get(Number(row.branch_id));
       if (!row.branch_id || (br && isFactoryUnit(br))) continue;
       const tierType = row.item_type === 'fabric' ? 'fabric' : row.item_type === 'trim' ? 'trim' : 'product';
-      const refId = row.item_id ? Number(row.item_id) : row.item_name;
+      const numericId = row.item_id && /^\d+$/.test(String(row.item_id)) ? Number(row.item_id) : null;
+      const itemNameClean = (row.item_name || `Item #${row.item_id}`).trim();
       const sizeVal = row.size || '';
-      const key = `${row.branch_id}|${tierType}|${refId}|${sizeVal}`;
-      if (existingKeys.has(key)) continue;
-      existingKeys.add(key);
+      const idKey = `${row.branch_id}|${tierType}|${numericId || itemNameClean}|${sizeVal}`;
+      const nameKey = `NAME|${row.branch_id}|${tierType}|${itemNameClean.toLowerCase()}|${sizeVal}`;
+      if (existingKeys.has(idKey) || existingKeys.has(nameKey)) continue;
+      existingKeys.add(idKey);
+      existingKeys.add(nameKey);
       toInsert.push({
         branch_id: Number(row.branch_id),
         item_type: tierType,
-        product_id: tierType === 'product' && row.item_id ? Number(row.item_id) : null,
-        fabric_id: tierType === 'fabric' && row.item_id ? Number(row.item_id) : null,
-        trim_id: tierType === 'trim' && row.item_id ? Number(row.item_id) : null,
-        item_name: row.item_name || `Item #${row.item_id}`,
+        product_id: tierType === 'product' ? numericId : null,
+        fabric_id: tierType === 'fabric' ? numericId : null,
+        trim_id: tierType === 'trim' ? numericId : null,
+        item_name: itemNameClean,
         size: sizeVal,
         open_qty: Number(row.quantity || 0),
         reserved_qty: 0,
@@ -161,26 +167,55 @@ exports.getStockSummary = async (req, res) => {
     const filteredOpen = (openData || []).filter((row) => !row.branches || !isFactoryUnit(row.branches));
 
     // Resolve master unit_price for any inventory_balances rows whose unit_price is 0/null
-    const missingFabIds = [...new Set(filteredOpen.filter((r) => !(Number(r.unit_price) > 0) && r.fabric_id).map((r) => r.fabric_id))];
-    const missingTrimIds = [...new Set(filteredOpen.filter((r) => !(Number(r.unit_price) > 0) && r.trim_id).map((r) => r.trim_id))];
-    const missingProdIds = [...new Set(filteredOpen.filter((r) => !(Number(r.unit_price) > 0) && r.product_id).map((r) => r.product_id))];
+    const needsPrice = filteredOpen.filter((r) => !(Number(r.unit_price) > 0));
+    const missingFabIds = [...new Set(needsPrice.filter((r) => r.fabric_id).map((r) => r.fabric_id))];
+    const missingTrimIds = [...new Set(needsPrice.filter((r) => r.trim_id).map((r) => r.trim_id))];
+    const missingProdIds = [...new Set(needsPrice.filter((r) => r.product_id).map((r) => r.product_id))];
+    const hasUnlinkedPriceRows = needsPrice.some((r) => !r.fabric_id && !r.trim_id && !r.product_id);
 
     const [fabPricesRes, trimPricesRes, prodPricesRes] = await Promise.all([
-      missingFabIds.length ? supabase.from('fabrics').select('id, cost_per_meter').in('id', missingFabIds) : Promise.resolve({ data: [] }),
-      missingTrimIds.length ? supabase.from('trims').select('id, cost_per_unit').in('id', missingTrimIds) : Promise.resolve({ data: [] }),
-      missingProdIds.length ? supabase.from('products').select('id, selling_price, cost_price').in('id', missingProdIds) : Promise.resolve({ data: [] }),
+      hasUnlinkedPriceRows
+        ? supabase.from('fabrics').select('id, name, brand_name, cost_per_meter')
+        : missingFabIds.length
+          ? supabase.from('fabrics').select('id, name, brand_name, cost_per_meter').in('id', missingFabIds)
+          : Promise.resolve({ data: [] }),
+      hasUnlinkedPriceRows
+        ? supabase.from('trims').select('id, name, cost_per_unit')
+        : missingTrimIds.length
+          ? supabase.from('trims').select('id, name, cost_per_unit').in('id', missingTrimIds)
+          : Promise.resolve({ data: [] }),
+      hasUnlinkedPriceRows
+        ? supabase.from('products').select('id, name, selling_price, cost_price')
+        : missingProdIds.length
+          ? supabase.from('products').select('id, name, selling_price, cost_price').in('id', missingProdIds)
+          : Promise.resolve({ data: [] }),
     ]);
 
     const fabPriceMap = new Map((fabPricesRes.data || []).map((f) => [Number(f.id), Number(f.cost_per_meter || 0)]));
+    const fabNamePriceMap = new Map();
+    for (const f of fabPricesRes.data || []) {
+      const p = Number(f.cost_per_meter || 0);
+      if (f.name) fabNamePriceMap.set(String(f.name).trim().toLowerCase(), p);
+      const full = [f.brand_name, f.name].filter(Boolean).join(' ').trim().toLowerCase();
+      if (full) fabNamePriceMap.set(full, p);
+    }
     const trimPriceMap = new Map((trimPricesRes.data || []).map((t) => [Number(t.id), Number(t.cost_per_unit || 0)]));
+    const trimNamePriceMap = new Map((trimPricesRes.data || []).map((t) => [String(t.name || '').trim().toLowerCase(), Number(t.cost_per_unit || 0)]));
     const prodPriceMap = new Map((prodPricesRes.data || []).map((p) => [Number(p.id), Number(p.selling_price || p.cost_price || 0)]));
+    const prodNamePriceMap = new Map((prodPricesRes.data || []).map((p) => [String(p.name || '').trim().toLowerCase(), Number(p.selling_price || p.cost_price || 0)]));
 
     const openStock = filteredOpen.map((row) => {
       let resolvedPrice = Number(row.unit_price || 0);
+      const nm = String(row.item_name || '').trim().toLowerCase();
       if (!(resolvedPrice > 0)) {
         if (row.fabric_id) resolvedPrice = fabPriceMap.get(Number(row.fabric_id)) || 0;
         else if (row.trim_id) resolvedPrice = trimPriceMap.get(Number(row.trim_id)) || 0;
         else if (row.product_id) resolvedPrice = prodPriceMap.get(Number(row.product_id)) || 0;
+        if (!(resolvedPrice > 0) && nm) {
+          if (row.item_type === 'fabric') resolvedPrice = fabNamePriceMap.get(nm) || 0;
+          else if (row.item_type === 'trim') resolvedPrice = trimNamePriceMap.get(nm) || 0;
+          else resolvedPrice = prodNamePriceMap.get(nm) || 0;
+        }
       }
       return applyBranchPricingToRecord(
         {
@@ -400,293 +435,6 @@ exports.reserveForDeal = async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
-};
-
-/**
- * Helper: Find matching inventory_balances row for a quotation item / order line.
- */
-async function findBalanceForOrderLine(branchId, item) {
-  const { data: rows } = await supabase
-    .from('inventory_balances')
-    .select('*')
-    .eq('branch_id', Number(branchId));
-  if (!rows || rows.length === 0) return null;
-
-  const prodId = item.product_id ? Number(item.product_id) : null;
-  const fabId = item.fabric_id ? Number(item.fabric_id) : null;
-  const trimId = item.trim_id ? Number(item.trim_id) : null;
-  const itemName = String(item.item_description || item.product_name || item.description || '').trim().toLowerCase();
-
-  if (prodId) {
-    const m = rows.find((r) => r.item_type === 'product' && Number(r.product_id) === prodId);
-    if (m) return m;
-  }
-  if (fabId) {
-    const m = rows.find((r) => r.item_type === 'fabric' && Number(r.fabric_id) === fabId);
-    if (m) return m;
-  }
-  if (trimId) {
-    const m = rows.find((r) => r.item_type === 'trim' && Number(r.trim_id) === trimId);
-    if (m) return m;
-  }
-  if (itemName) {
-    const m = rows.find((r) => String(r.item_name || '').trim().toLowerCase() === itemName);
-    if (m) return m;
-  }
-  return null;
-}
-
-/**
- * Internal helper: Reserve Open Stock -> Reserved Stock when a Sales Order is created.
- * Idempotent: skips if ACTIVE RESERVED allocations already exist for this Sales Order.
- */
-exports.reserveOrderStockInternal = async (orderId, branchId, performedBy = 'System') => {
-  try {
-    if (!orderId) return { reserved: 0 };
-    const { data: existingAllocs } = await supabase
-      .from('stock_allocations')
-      .select('id')
-      .eq('source_type', 'SALES_ORDER')
-      .eq('source_id', Number(orderId))
-      .eq('allocation_type', 'RESERVED')
-      .eq('status', 'ACTIVE');
-    if (existingAllocs && existingAllocs.length > 0) return { reserved: 0, alreadyReserved: true };
-
-    const { data: order } = await supabase
-      .from('orders')
-      .select('id, order_no, branch_id, quotation_id, quotations(id, organization_id, organizations(name))')
-      .eq('id', Number(orderId))
-      .maybeSingle();
-    if (!order || !order.quotation_id) return { reserved: 0 };
-
-    const effBranchId = Number(branchId || order.branch_id || (await getHqWarehouseBranchId()) || 1);
-    const { data: qItems } = await supabase
-      .from('quotation_items')
-      .select('*')
-      .eq('quotation_id', order.quotation_id);
-
-    let reservedLines = 0;
-    for (const item of qItems || []) {
-      const reqQty = Number(item.quantity || 0);
-      if (reqQty <= 0) continue;
-      const bal = await findBalanceForOrderLine(effBranchId, item);
-      if (!bal || Number(bal.open_qty || 0) <= 0) continue;
-
-      const take = Math.min(reqQty, Number(bal.open_qty || 0));
-      if (take <= 0) continue;
-
-      await supabase
-        .from('inventory_balances')
-        .update({
-          open_qty: Number(bal.open_qty || 0) - take,
-          reserved_qty: Number(bal.reserved_qty || 0) + take,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', bal.id);
-
-      await supabase.from('stock_allocations').insert([{
-        branch_id: bal.branch_id,
-        inventory_balance_id: bal.id,
-        item_type: bal.item_type,
-        item_id: bal.product_id || bal.fabric_id || bal.trim_id || null,
-        item_name: bal.item_name,
-        size: bal.size || '',
-        allocation_type: 'RESERVED',
-        source_type: 'SALES_ORDER',
-        source_id: Number(order.id),
-        source_no: order.order_no,
-        customer_name: order.quotations?.organizations?.name || null,
-        qty: take,
-        status: 'ACTIVE',
-        created_by: String(performedBy || 'System'),
-      }]);
-      reservedLines++;
-    }
-    return { reserved: reservedLines };
-  } catch (err) {
-    console.warn('[StockTier] reserveOrderStockInternal warning:', err.message);
-    return { reserved: 0, error: err.message };
-  }
-};
-
-/**
- * Internal helper: Commit Stock (Reserved -> Committed, remainder from Open -> Committed)
- * when an automated or SO-derived Proforma Invoice is created.
- * Idempotent: skips if ACTIVE COMMITTED allocations already exist for this Sales Order.
- */
-exports.commitOrderStockInternal = async (orderId, proformaNo, branchId, performedBy = 'System') => {
-  try {
-    if (!orderId) return { committed: 0 };
-    const { data: existingCommit } = await supabase
-      .from('stock_allocations')
-      .select('id')
-      .eq('source_type', 'PROFORMA_FROM_ORDER')
-      .eq('source_id', Number(orderId))
-      .eq('allocation_type', 'COMMITTED')
-      .eq('status', 'ACTIVE');
-    if (existingCommit && existingCommit.length > 0) return { committed: 0, alreadyCommitted: true };
-
-    const { data: order } = await supabase
-      .from('orders')
-      .select('id, order_no, branch_id, quotation_id, quotations(id, organization_id, organizations(name))')
-      .eq('id', Number(orderId))
-      .maybeSingle();
-    if (!order) return { committed: 0 };
-
-    const effBranchId = Number(branchId || order.branch_id || (await getHqWarehouseBranchId()) || 1);
-    const customerName = order.quotations?.organizations?.name || null;
-    let committedLines = 0;
-
-    // 1. Convert any ACTIVE RESERVED allocations for this Sales Order into COMMITTED
-    const { data: activeReserved } = await supabase
-      .from('stock_allocations')
-      .select('*')
-      .eq('source_type', 'SALES_ORDER')
-      .eq('source_id', Number(order.id))
-      .eq('allocation_type', 'RESERVED')
-      .eq('status', 'ACTIVE');
-
-    const committedByBalance = new Map();
-    for (const resAlloc of activeReserved || []) {
-      const qty = Number(resAlloc.qty || 0);
-      if (qty <= 0 || !resAlloc.inventory_balance_id) continue;
-
-      const { data: bal } = await supabase
-        .from('inventory_balances')
-        .select('*')
-        .eq('id', resAlloc.inventory_balance_id)
-        .maybeSingle();
-      if (bal) {
-        await supabase
-          .from('inventory_balances')
-          .update({
-            reserved_qty: Math.max(0, Number(bal.reserved_qty || 0) - qty),
-            committed_qty: Number(bal.committed_qty || 0) + qty,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', bal.id);
-      }
-
-      await supabase
-        .from('stock_allocations')
-        .update({ status: 'CONSUMED', updated_at: new Date().toISOString() })
-        .eq('id', resAlloc.id);
-
-      await supabase.from('stock_allocations').insert([{
-        branch_id: resAlloc.branch_id,
-        inventory_balance_id: resAlloc.inventory_balance_id,
-        item_type: resAlloc.item_type,
-        item_id: resAlloc.item_id,
-        item_name: resAlloc.item_name,
-        size: resAlloc.size || '',
-        allocation_type: 'COMMITTED',
-        source_type: 'PROFORMA_FROM_ORDER',
-        source_id: Number(order.id),
-        source_no: proformaNo || order.order_no,
-        customer_name: customerName,
-        qty,
-        status: 'ACTIVE',
-        created_by: String(performedBy || 'System'),
-      }]);
-      committedByBalance.set(
-        Number(resAlloc.inventory_balance_id),
-        (committedByBalance.get(Number(resAlloc.inventory_balance_id)) || 0) + qty
-      );
-      committedLines++;
-    }
-
-    // 2. For any quotation items not yet covered by reserved stock, commit directly from open_qty
-    if (order.quotation_id) {
-      const { data: qItems } = await supabase
-        .from('quotation_items')
-        .select('*')
-        .eq('quotation_id', order.quotation_id);
-
-      for (const item of qItems || []) {
-        const reqQty = Number(item.quantity || 0);
-        if (reqQty <= 0) continue;
-        const bal = await findBalanceForOrderLine(effBranchId, item);
-        if (!bal) continue;
-        const already = committedByBalance.get(Number(bal.id)) || 0;
-        const remainingNeed = Math.max(0, reqQty - already);
-        if (remainingNeed <= 0 || Number(bal.open_qty || 0) <= 0) continue;
-
-        const take = Math.min(remainingNeed, Number(bal.open_qty || 0));
-        if (take <= 0) continue;
-
-        await supabase
-          .from('inventory_balances')
-          .update({
-            open_qty: Number(bal.open_qty || 0) - take,
-            committed_qty: Number(bal.committed_qty || 0) + take,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', bal.id);
-
-        await supabase.from('stock_allocations').insert([{
-          branch_id: bal.branch_id,
-          inventory_balance_id: bal.id,
-          item_type: bal.item_type,
-          item_id: bal.product_id || bal.fabric_id || bal.trim_id || null,
-          item_name: bal.item_name,
-          size: bal.size || '',
-          allocation_type: 'COMMITTED',
-          source_type: 'PROFORMA_FROM_ORDER',
-          source_id: Number(order.id),
-          source_no: proformaNo || order.order_no,
-          customer_name: customerName,
-          qty: take,
-          status: 'ACTIVE',
-          created_by: String(performedBy || 'System'),
-        }]);
-        committedLines++;
-      }
-    }
-
-    return { committed: committedLines };
-  } catch (err) {
-    console.warn('[StockTier] commitOrderStockInternal warning:', err.message);
-    return { committed: 0, error: err.message };
-  }
-};
-
-/**
- * Internal helper: Deduct Open Stock for Counter Sale / In-Stock Direct Tax Invoice.
- */
-exports.deductOpenStockForDirectSale = async (branchId, items = []) => {
-  const deductions = [];
-  for (const it of items || []) {
-    const qty = Number(it.quantity || 0);
-    if (qty <= 0) continue;
-
-    let bal = null;
-    if (it.inventory_balance_id) {
-      const { data } = await supabase
-        .from('inventory_balances')
-        .select('*')
-        .eq('id', Number(it.inventory_balance_id))
-        .maybeSingle();
-      bal = data;
-    } else if (branchId) {
-      bal = await findBalanceForOrderLine(branchId, it);
-    }
-    if (!bal) continue;
-    if (Number(bal.open_qty || 0) < qty) {
-      throw new Error(`Insufficient Open Stock for "${bal.item_name}". Available: ${bal.open_qty}, Requested: ${qty}`);
-    }
-    deductions.push({ bal, qty });
-  }
-
-  for (const d of deductions) {
-    await supabase
-      .from('inventory_balances')
-      .update({
-        open_qty: Number(d.bal.open_qty || 0) - d.qty,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', d.bal.id);
-  }
-  return deductions.length;
 };
 
 /**

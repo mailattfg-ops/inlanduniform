@@ -170,8 +170,8 @@ exports.fabrics = {
             images: images || [],
             latest_sam:
               latest_sam !== undefined &&
-              latest_sam !== null &&
-              latest_sam !== ""
+                latest_sam !== null &&
+                latest_sam !== ""
                 ? parseFloat(latest_sam)
                 : 0,
             vendors: vendors || [],
@@ -229,7 +229,7 @@ exports.fabrics = {
           code,
           name: finalName,
           brand_name: brand_name || null,
-          quantity: quantity || 0,
+          ...(quantity !== undefined && quantity !== null && quantity !== "" ? { quantity: parseFloat(quantity) || 0 } : {}),
           shade: shade || null,
           width: width || null,
           description: description || null,
@@ -316,7 +316,7 @@ exports.buttons = {
         .from("trims")
         .select("*, trim_categories(name)");
       if (!trimError && trimButtons && trimButtons.length > 0) {
-        const filtered = trimButtons.filter(t => 
+        const filtered = trimButtons.filter(t =>
           (t.trim_categories?.name || '').toLowerCase() === 'button' ||
           (t.name || '').toLowerCase().includes('button')
         );
@@ -354,8 +354,8 @@ exports.buttons = {
             description: description || null,
             unit_price:
               unit_price !== undefined &&
-              unit_price !== "" &&
-              unit_price !== null
+                unit_price !== "" &&
+                unit_price !== null
                 ? parseFloat(unit_price)
                 : null,
             quantity:
@@ -364,8 +364,8 @@ exports.buttons = {
                 : 0,
             low_stock_threshold:
               low_stock_threshold !== undefined &&
-              low_stock_threshold !== "" &&
-              low_stock_threshold !== null
+                low_stock_threshold !== "" &&
+                low_stock_threshold !== null
                 ? parseFloat(low_stock_threshold)
                 : 10,
             images: images || [],
@@ -409,8 +409,8 @@ exports.buttons = {
               : 0,
           low_stock_threshold:
             low_stock_threshold !== undefined &&
-            low_stock_threshold !== "" &&
-            low_stock_threshold !== null
+              low_stock_threshold !== "" &&
+              low_stock_threshold !== null
               ? parseFloat(low_stock_threshold)
               : 10,
           images: images || [],
@@ -491,7 +491,7 @@ exports.threads = {
         .from("trims")
         .select("*, trim_categories(name, default_uom)");
       if (!trimError && trimThreads && trimThreads.length > 0) {
-        const filtered = trimThreads.filter(t => 
+        const filtered = trimThreads.filter(t =>
           (t.trim_categories?.name || '').toLowerCase() === 'thread' ||
           (t.name || '').toLowerCase().includes('thread')
         );
@@ -535,8 +535,8 @@ exports.threads = {
             description: description || null,
             unit_price:
               unit_price !== undefined &&
-              unit_price !== "" &&
-              unit_price !== null
+                unit_price !== "" &&
+                unit_price !== null
                 ? parseFloat(unit_price)
                 : null,
             quantity:
@@ -545,8 +545,8 @@ exports.threads = {
                 : 0,
             low_stock_threshold:
               low_stock_threshold !== undefined &&
-              low_stock_threshold !== "" &&
-              low_stock_threshold !== null
+                low_stock_threshold !== "" &&
+                low_stock_threshold !== null
                 ? parseFloat(low_stock_threshold)
                 : 10,
             images: images || [],
@@ -592,8 +592,8 @@ exports.threads = {
               : 0,
           low_stock_threshold:
             low_stock_threshold !== undefined &&
-            low_stock_threshold !== "" &&
-            low_stock_threshold !== null
+              low_stock_threshold !== "" &&
+              low_stock_threshold !== null
               ? parseFloat(low_stock_threshold)
               : 10,
           images: images || [],
@@ -952,7 +952,7 @@ function parseTrimMetadata(item) {
         if (!size && meta.size) size = meta.size;
         if (!size_uom && meta.size_uom) size_uom = meta.size_uom;
         desc = desc.replace(/<!--TRIM_META:\{.*?\}-->/, '').trim();
-      } catch (e) {}
+      } catch (e) { }
     } else {
       const bMatch = desc.match(/\[Brand:\s*([^\]]+)\]/i);
       if (bMatch && !brand_name) brand_name = bMatch[1].trim();
@@ -1107,8 +1107,8 @@ exports.trims = {
         uom: finalUom,
         unit_price:
           unit_price !== undefined &&
-          unit_price !== "" &&
-          unit_price !== null
+            unit_price !== "" &&
+            unit_price !== null
             ? parseFloat(unit_price)
             : 0,
         quantity:
@@ -1117,8 +1117,8 @@ exports.trims = {
             : 0,
         low_stock_threshold:
           low_stock_threshold !== undefined &&
-          low_stock_threshold !== "" &&
-          low_stock_threshold !== null
+            low_stock_threshold !== "" &&
+            low_stock_threshold !== null
             ? parseFloat(low_stock_threshold)
             : 10,
         images: images || [],
@@ -1846,7 +1846,7 @@ exports.purchaseOrders = {
               pSize = parsed.size;
               pName = parsed.name;
               pArt = parsed.art_number;
-            } catch (e) {}
+            } catch (e) { }
           } else if (item.item_name.startsWith('PRODUCT:')) {
             const parts = item.item_name.split(':');
             pId = parts[1];
@@ -1887,7 +1887,7 @@ exports.purchaseOrders = {
               .select("id, name, code, unit_price")
               .in("id", missingTrimIds);
             (btnData || []).forEach(b => trimsMap.set(String(b.id), { ...b, uom: 'pcs' }));
-          } catch (e) {}
+          } catch (e) { }
 
           const stillMissing = missingTrimIds.filter(id => !trimsMap.has(String(id)));
           if (stillMissing.length > 0) {
@@ -1897,7 +1897,7 @@ exports.purchaseOrders = {
                 .select("id, name, code, unit_price, uom")
                 .in("id", stillMissing);
               (thrdData || []).forEach(th => trimsMap.set(String(th.id), { ...th, uom: th.uom || 'cones' }));
-            } catch (e) {}
+            } catch (e) { }
           }
         }
       }
@@ -1978,7 +1978,7 @@ exports.purchaseOrders = {
       if (items && items.length > 0) {
         const itemsToInsert = items.map((item) => {
           const itemType = item.item_type || (item.fabric_id ? 'fabric' : (item.trim_id ? 'trim' : (item.product_id ? 'product' : 'fabric')));
-          
+
           let itemName = item.item_name || '';
           if (itemType === 'product' && !itemName) {
             itemName = JSON.stringify({
@@ -2192,7 +2192,7 @@ exports.purchaseOrders = {
                 const parsed = JSON.parse(item.item_name);
                 productId = parsed.product_id;
                 if (parsed.size) productSize = parsed.size;
-              } catch (e) {}
+              } catch (e) { }
             } else if (item.item_name.startsWith('PRODUCT:')) {
               const parts = item.item_name.split(':');
               productId = parts[1];

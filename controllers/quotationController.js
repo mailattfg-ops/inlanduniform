@@ -129,7 +129,7 @@ async function resolveOrCreateQuotationItemDesignNumber(item, options = {}) {
     Array.isArray(item.trims) && item.trims.length > 0
       ? item.trims
       : Array.isArray(item.size_breakdown?.trims) &&
-          item.size_breakdown.trims.length > 0
+        item.size_breakdown.trims.length > 0
         ? item.size_breakdown.trims
         : [];
 
@@ -432,7 +432,7 @@ async function resolveOrCreateQuotationItemDesignNumber(item, options = {}) {
     if (dnError) {
       console.warn("⚠️ [DNS_RESOLVE] Notice: fullPayload insert into design_numbers failed:", dnError.message);
       console.warn("⚠️ (If columns do not exist, run inlanduniform/migrations/RUN_DNS_FIX_MIGRATION.sql in Supabase SQL Editor!)");
-      
+
       // Tier 1: Try insert with basic columns { code, name, description, art_number }
       const tier1Payload = {
         code: nextCode,
@@ -963,7 +963,7 @@ exports.getQuotationDetails = async (req, res) => {
       ) {
         try {
           it.size_breakdown = JSON.parse(it.notes);
-        } catch (e) {}
+        } catch (e) { }
       }
       if (it.size_breakdown) {
         if (
@@ -1009,7 +1009,7 @@ exports.getQuotationDetails = async (req, res) => {
           .from("quotations")
           .update({ final_quote_value: resolvedFinalQuoteValue })
           .eq("id", id)
-          .then(() => {})
+          .then(() => { })
           .catch((e) => console.warn("Failed to auto-heal quotation final_quote_value:", e.message));
       }
     }
@@ -1019,7 +1019,7 @@ exports.getQuotationDetails = async (req, res) => {
       final_quote_value: resolvedFinalQuoteValue,
       estimated_expenses:
         quotation.estimated_expenses !== undefined &&
-        quotation.estimated_expenses !== null
+          quotation.estimated_expenses !== null
           ? quotation.estimated_expenses
           : quotation.metrics_summary?.estimated_expenses || 0,
       items: enrichedItems || [],
@@ -1429,8 +1429,8 @@ exports.createQuotation = async (req, res) => {
     if (!resolvedFinalQuoteValue) {
       const preTax = Number(metrics_summary?.pre_tax_subtotal) || Number(estimated_expenses) || 0;
       const gstPercent = Number(metrics_summary?.gst_percent) || 0;
-      const taxAmount = metrics_summary?.tax_amount !== undefined 
-        ? Number(metrics_summary.tax_amount) 
+      const taxAmount = metrics_summary?.tax_amount !== undefined
+        ? Number(metrics_summary.tax_amount)
         : (preTax * (gstPercent / 100));
       resolvedFinalQuoteValue = Number((preTax + taxAmount).toFixed(2));
     }
@@ -1526,7 +1526,7 @@ exports.createQuotation = async (req, res) => {
           item.main_fabric_meters !== undefined
             ? item.main_fabric_meters
             : (item.size_breakdown && item.size_breakdown.main_fabric_meters) ||
-              null,
+            null,
         attachment_fabric1_id:
           item.attachment_fabric1_id ||
           (item.size_breakdown && item.size_breakdown.attachment_fabric1_id) ||
@@ -1535,8 +1535,8 @@ exports.createQuotation = async (req, res) => {
           item.attachment_fabric1_meters !== undefined
             ? item.attachment_fabric1_meters
             : (item.size_breakdown &&
-                item.size_breakdown.attachment_fabric1_meters) ||
-              null,
+              item.size_breakdown.attachment_fabric1_meters) ||
+            null,
         attachment_fabric2_id:
           item.attachment_fabric2_id ||
           (item.size_breakdown && item.size_breakdown.attachment_fabric2_id) ||
@@ -1545,8 +1545,8 @@ exports.createQuotation = async (req, res) => {
           item.attachment_fabric2_meters !== undefined
             ? item.attachment_fabric2_meters
             : (item.size_breakdown &&
-                item.size_breakdown.attachment_fabric2_meters) ||
-              null,
+              item.size_breakdown.attachment_fabric2_meters) ||
+            null,
         trims:
           item.trims ||
           (item.size_breakdown && item.size_breakdown.trims) ||
@@ -2231,7 +2231,7 @@ exports.updateQuotation = async (req, res) => {
           item.main_fabric_meters !== undefined
             ? item.main_fabric_meters
             : (item.size_breakdown && item.size_breakdown.main_fabric_meters) ||
-              null,
+            null,
         attachment_fabric1_id:
           item.attachment_fabric1_id ||
           (item.size_breakdown && item.size_breakdown.attachment_fabric1_id) ||
@@ -2240,8 +2240,8 @@ exports.updateQuotation = async (req, res) => {
           item.attachment_fabric1_meters !== undefined
             ? item.attachment_fabric1_meters
             : (item.size_breakdown &&
-                item.size_breakdown.attachment_fabric1_meters) ||
-              null,
+              item.size_breakdown.attachment_fabric1_meters) ||
+            null,
         attachment_fabric2_id:
           item.attachment_fabric2_id ||
           (item.size_breakdown && item.size_breakdown.attachment_fabric2_id) ||
@@ -2250,8 +2250,8 @@ exports.updateQuotation = async (req, res) => {
           item.attachment_fabric2_meters !== undefined
             ? item.attachment_fabric2_meters
             : (item.size_breakdown &&
-                item.size_breakdown.attachment_fabric2_meters) ||
-              null,
+              item.size_breakdown.attachment_fabric2_meters) ||
+            null,
         trims:
           item.trims ||
           (item.size_breakdown && item.size_breakdown.trims) ||
@@ -2427,7 +2427,7 @@ exports.updateQuotation = async (req, res) => {
                 lead_id: ml.id,
                 stage: "Deals",
                 transition_reason: `Quotation #${quote.quotation_no || id} approved by Operations Team (SO Draft)`
-              }]).then(() => {}, () => {});
+              }]).then(() => { }, () => { });
 
               await supabase.from("lead_activities").insert([{
                 lead_id: ml.id,
@@ -2436,7 +2436,7 @@ exports.updateQuotation = async (req, res) => {
                 performed_by_name: req.user?.fullName || req.user?.full_name || "Operations Team",
                 notes: `Quotation #${quote.quotation_no || id} approved by Operations Team. Pipeline advanced to Deals as SO Draft.`,
                 outcome: "deal_won"
-              }]).then(() => {}, () => {});
+              }]).then(() => { }, () => { });
             }
           }
         }
@@ -3127,9 +3127,9 @@ exports.getSharePDF = async (req, res) => {
       const subtotal = quote.metrics_summary?.pre_tax_subtotal != null
         ? Number(quote.metrics_summary.pre_tax_subtotal)
         : ((items || []).reduce(
-            (acc, item) => acc + Number(item.total_price || 0),
-            0,
-          ) || 0);
+          (acc, item) => acc + Number(item.total_price || 0),
+          0,
+        ) || 0);
       const gstRate = quote.metrics_summary?.gst_percent != null
         ? Number(quote.metrics_summary.gst_percent)
         : 0;
@@ -3145,10 +3145,10 @@ exports.getSharePDF = async (req, res) => {
       });
       const deliveryDateStr = quote.expected_delivery_date
         ? new Date(quote.expected_delivery_date).toLocaleDateString("en-IN", {
-            month: "long",
-            day: "numeric",
-            year: "numeric",
-          })
+          month: "long",
+          day: "numeric",
+          year: "numeric",
+        })
         : "N/A";
 
       // Construct target departments breakdown HTML if departments are saved
@@ -3568,16 +3568,15 @@ exports.getSharePDF = async (req, res) => {
             </div>
 
             <!-- CUSTOM COVER LETTER SECTION -->
-            ${
-              quote.metrics_summary?.cover_letter
-                ? `
+            ${quote.metrics_summary?.cover_letter
+          ? `
               <div class="avoid-break py-6 border-b border-gray-100">
                 <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-3">Letter of Proposal</p>
                 <div class="text-xs text-gray-600 leading-relaxed font-medium whitespace-pre-line bg-gray-50/50 px-6 py-5 rounded-2xl border border-gray-150">${String(quote.metrics_summary.cover_letter).trim()}</div>
               </div>
             `
-                : ""
-            }
+          : ""
+        }
 
             <!-- SPECIFICATIONS TABLE -->
             <div class="${quote.metrics_summary?.cover_letter ? 'page-break-before ' : ''}py-4" ${quote.metrics_summary?.cover_letter ? 'style="page-break-before: always; break-before: page;"' : ''}>
@@ -3641,16 +3640,15 @@ exports.getSharePDF = async (req, res) => {
             </div>
 
             <!-- PAYMENT QR CODE -->
-            ${
-              companySettings.qr_image
-                ? `
+            ${companySettings.qr_image
+          ? `
             <div class="avoid-break mt-4 p-4 bg-white border border-gray-150 rounded-2xl flex flex-col items-center justify-center text-center">
               <p class="text-[8px] font-black text-gray-450 uppercase tracking-widest mb-2">Scan QR Code to Pay</p>
               <img src="${companySettings.qr_image}" alt="Payment QR Code" style="width: 120px; height: 120px; object-fit: contain;" />
             </div>
             `
-                : ""
-            }
+          : ""
+        }
 
             <!-- SIGNATURES BLOCK -->
             <div class="avoid-break grid grid-cols-2 gap-12 mt-6 pt-4 border-t border-gray-100 text-xs">
@@ -3725,8 +3723,8 @@ exports.getSharePDF = async (req, res) => {
           </div>
           <h2 class="text-xl font-black text-zinc-900 tracking-tight">${isDraftCopy ? "Generating Draft Proposal PDF" : "Generating Proposal PDF"}</h2>
           <p class="text-xs text-gray-500 mt-2 leading-relaxed">${isDraftCopy
-            ? "This is a draft for your review. It is not yet approved and is subject to change."
-            : "Please wait, your official proposal document is compiling and will download automatically."}</p>
+        ? "This is a draft for your review. It is not yet approved and is subject to change."
+        : "Please wait, your official proposal document is compiling and will download automatically."}</p>
           
           <div class="mt-6 w-full bg-gray-100 rounded-full h-1.5 overflow-hidden">
             <div class="bg-[#C82A2B] h-1.5 rounded-full animate-shimmer" style="width: 70%;"></div>
@@ -4096,7 +4094,7 @@ exports.listDesignNumbers = async (req, res) => {
       if (dn.material_combination) {
         try {
           dnCombination = JSON.parse(dn.material_combination);
-        } catch (e) {}
+        } catch (e) { }
       }
 
       const effectiveProdId = dn.product_id || dnCombination?.product_id || null;
@@ -4183,7 +4181,7 @@ exports.listDesignNumbers = async (req, res) => {
           );
           let varComb = null;
           if (variant.material_combination) {
-            try { varComb = JSON.parse(variant.material_combination); } catch (e) {}
+            try { varComb = JSON.parse(variant.material_combination); } catch (e) { }
           }
           const parentConsumption = parentProduct
             ? parentProduct.class_fabric_consumption || {}
@@ -4364,7 +4362,7 @@ exports.logQuotationFollowUp = async (req, res) => {
 
     const { data: updatedQuote, error: updateErr } = await supabase
       .from('quotations')
-      .update({ 
+      .update({
         metrics_summary: updatedMetrics,
         status: targetStatus,
         updated_at: now.toISOString()
@@ -4433,7 +4431,7 @@ exports.logQuotationFollowUp = async (req, res) => {
                 lead_id: ml.id,
                 stage: "Deals",
                 transition_reason: `Quotation #${quotation.quotation_no || id} approved by customer (SO Draft)`
-              }]).then(() => {}, () => {});
+              }]).then(() => { }, () => { });
             }
           }
         }
@@ -4898,25 +4896,42 @@ exports.corporateApproveSo = async (req, res) => {
           date: new Date()
         });
 
-        const { data: insOrd } = await supabase
+        const { data: insOrd, error: insOrdErr } = await supabase
           .from('orders')
           .insert([{
             quotation_id: quotation.id,
             branch_id: branch_id,
             order_no: order_no,
-            barcode: `BRC-${order_no}`,
             status: 'Corporate Accepted',
             corporate_action: 'Accepted',
+            corporate_reason: approval_notes || null,
             corporate_action_at: now,
             corporate_action_by: req.user?.id || null,
-            corporate_action_reason: approval_notes || null,
-            order_notes: approval_notes || '',
             created_at: now,
             updated_at: now
           }])
           .select()
           .single();
-        finalOrder = insOrd;
+
+        if (insOrdErr) {
+          // Fallback without optional corporate columns if schema cache is older
+          const { data: baseOrd, error: baseOrdErr } = await supabase
+            .from('orders')
+            .insert([{
+              quotation_id: quotation.id,
+              branch_id: branch_id,
+              order_no: order_no,
+              status: 'Corporate Accepted',
+              created_at: now,
+              updated_at: now
+            }])
+            .select()
+            .single();
+          if (baseOrdErr) throw baseOrdErr;
+          finalOrder = baseOrd;
+        } else {
+          finalOrder = insOrd;
+        }
       }
 
       if (finalOrder) {
@@ -4926,9 +4941,20 @@ exports.corporateApproveSo = async (req, res) => {
           quotation,
           performedBy: req.user?.id || null
         });
+        try {
+          const stockTierController = require('./stockTierController');
+          await stockTierController.reserveOrderStockInternal(
+            finalOrder.id,
+            finalOrder.branch_id || quotation.branch_id || 1,
+            req.user?.fullName || req.user?.id || 'Corporate'
+          );
+        } catch (resErr) {
+          console.warn('[corporateApproveSo] Warning reserving stock for SO:', resErr.message);
+        }
       }
     } catch (orderErr) {
-      console.warn('[corporateApproveSo] Warning creating order record:', orderErr.message);
+      console.error('[corporateApproveSo] Failed creating order record:', orderErr.message);
+      return res.status(500).json({ error: `Failed to create Sales Order: ${orderErr.message}` });
     }
 
     // Update associated lead to 'SO Converted Deals'

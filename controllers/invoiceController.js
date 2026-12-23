@@ -137,6 +137,42 @@ function calculateDueInfo(invoiceDateOrObj, creditPeriodDays, paymentStatus, pai
 }
 
 
+// Generate PR- number across both invoices (PR-) and quotations (QT-) so manual PRs never clash with quote-derived PRs
+async function generateUniqueProformaNumber(supabase, branch, date) {
+    const invCandidate = await generateNextDocumentNumber(supabase, {
+        prefix: 'PR',
+        table: 'invoices',
+        column: 'invoice_number',
+        branch,
+        date
+    });
+    const match = String(invCandidate).match(/^(PR-IU\d+-\d+\/\d{2})(\d{2,})(.*)$/);
+    if (!match) return invCandidate;
+
+    const prPrefix = match[1];
+    const qtPrefix = prPrefix.replace(/^PR-/, 'QT-');
+    const invSeq = parseInt(match[2], 10) || 1;
+
+    const { data: qtRows } = await supabase
+        .from('quotations')
+        .select('quotation_no')
+        .ilike('quotation_no', `${qtPrefix}%`);
+
+    let maxQtSeq = 0;
+    for (const q of qtRows || []) {
+        const qNo = String(q.quotation_no || '');
+        const rest = qNo.slice(qtPrefix.length);
+        const m = rest.match(/^(\d{2,})/);
+        if (m) {
+            const n = parseInt(m[1], 10);
+            if (!Number.isNaN(n) && n > maxQtSeq) maxQtSeq = n;
+        }
+    }
+
+    const nextSeq = Math.max(invSeq, maxQtSeq + 1);
+    return `${prPrefix}${String(nextSeq).padStart(2, '0')}`;
+}
+
 // 1. Create Invoice (Manual retail sale or against sales order)
 exports.createInvoice = async (req, res) => {
     try {
@@ -189,15 +225,17 @@ exports.createInvoice = async (req, res) => {
         const targetBranch = branch_id || req.user?.branchId || 1;
         const invoice_no = req.body.invoice_number && String(req.body.invoice_number).trim()
             ? String(req.body.invoice_number).trim()
-            : await generateNextDocumentNumber(supabase, {
-                prefix: isProforma ? 'PRM' : 'INV',
-                table: 'invoices',
-                column: 'invoice_number',
-                branch: targetBranch,
-                date: invDateStr
-            });
+            : isProforma
+                ? await generateUniqueProformaNumber(supabase, targetBranch, invDateStr)
+                : await generateNextDocumentNumber(supabase, {
+                    prefix: 'INV',
+                    table: 'invoices',
+                    column: 'invoice_number',
+                    branch: targetBranch,
+                    date: invDateStr
+                });
 
-        let subtotal = 0;
+        let rawLineSum = 0;
         let totalTax = 0;
 
         items.forEach(it => {
@@ -206,7 +244,7 @@ exports.createInvoice = async (req, res) => {
             const taxRate = parseFloat(it.tax_rate || 0);
             const lineTotal = qty * price;
 
-            subtotal += lineTotal;
+            rawLineSum += lineTotal;
 
             if (!is_tax_inclusive) {
                 totalTax += lineTotal * (taxRate / 100);
@@ -215,7 +253,9 @@ exports.createInvoice = async (req, res) => {
             }
         });
 
-        const totalAmount = is_tax_inclusive ? subtotal : subtotal + totalTax;
+        totalTax = Math.round(totalTax * 100) / 100;
+        const totalAmount = Math.round((is_tax_inclusive ? rawLineSum : rawLineSum + totalTax) * 100) / 100;
+        const subtotal = Math.round((is_tax_inclusive ? totalAmount - totalTax : rawLineSum) * 100) / 100;
 
         const effectiveSaleType = isProforma ? 'proforma' : (sale_type || (order_id ? 'bulk' : 'retail'));
         const effectivePaymentStatus = isProforma
@@ -239,6 +279,7 @@ exports.createInvoice = async (req, res) => {
             branch_id: targetBranch,
             customer_name: customer_name || null,
             sale_type: effectiveSaleType,
+            is_auto: Boolean(req.body.is_auto),
             status: effectivePaymentStatus || 'Unpaid',
             subtotal,
             tax_amount: totalTax,
@@ -516,8 +557,8 @@ exports.createInvoiceFromOrder = async (req, res) => {
         }
 
         // Credit period resolution
-        let effectiveCreditPeriod = credit_period_days 
-            ? parseInt(credit_period_days, 10) 
+        let effectiveCreditPeriod = credit_period_days
+            ? parseInt(credit_period_days, 10)
             : (org?.credit_period_days ? parseInt(org.credit_period_days, 10) : 30);
 
         // Fetch quotation items directly to guarantee complete item specifications
@@ -540,13 +581,13 @@ exports.createInvoiceFromOrder = async (req, res) => {
 
         // Determine tax rate and tax inclusiveness safely
         const effectiveTaxRate = parseFloat(
-            quote?.tax_percent !== undefined && quote?.tax_percent !== null 
-                ? quote.tax_percent 
+            quote?.tax_percent !== undefined && quote?.tax_percent !== null
+                ? quote.tax_percent
                 : (quote?.tax_rate !== undefined && quote?.tax_rate !== null ? quote.tax_rate : 5)
         );
 
-        const isTaxInclusive = quote?.is_tax_inclusive !== undefined 
-            ? quote.is_tax_inclusive 
+        const isTaxInclusive = quote?.is_tax_inclusive !== undefined
+            ? quote.is_tax_inclusive
             : (quote?.metrics_summary?.is_tax_inclusive !== undefined ? quote.metrics_summary.is_tax_inclusive : true);
 
         // Convert quotation items to invoice items
@@ -744,7 +785,7 @@ exports.listInvoices = async (req, res) => {
                         logMetaMap.set(Number(l.entity_id), l.details);
                     }
                 });
-            } catch (_) {}
+            } catch (_) { }
         }
 
         // Enrich all invoices with dynamic due status & credit deductions
@@ -1031,7 +1072,7 @@ exports.convertProformaToTaxInvoice = async (req, res) => {
                     .eq('entity_id', proforma.id)
                     .maybeSingle();
                 if (pfLog?.details) pfMeta = pfLog.details;
-            } catch (_) {}
+            } catch (_) { }
         }
 
         const resolvedCustomerName = proforma.organizations?.name || proforma.customer_name || pfMeta.customer_name || 'Walk-in Customer';
@@ -1056,6 +1097,7 @@ exports.convertProformaToTaxInvoice = async (req, res) => {
             branch_id: targetBranch,
             customer_name: resolvedCustomerName,
             sale_type: proforma.organization_id ? 'bulk' : 'retail',
+            is_auto: false,
             status: 'Unpaid',
             subtotal: proforma.subtotal,
             tax_amount: proforma.tax_amount || 0,
@@ -1138,7 +1180,7 @@ exports.convertProformaToTaxInvoice = async (req, res) => {
                     converted_from_proforma_id: proforma.id,
                 }
             }]);
-        } catch (_) {}
+        } catch (_) { }
 
         res.status(201).json({
             ...createdInv,
@@ -1194,13 +1236,7 @@ exports.createProformaFromOrderInternal = async (orderId, user = null) => {
 
     const quote = order.quotations;
     const targetBranch = order.branch_id || quote?.branch_id || user?.branchId || 1;
-    const proformaNo = await generateNextDocumentNumber(supabase, {
-        prefix: 'PR',
-        table: 'invoices',
-        column: 'invoice_number',
-        branch: targetBranch,
-        date: new Date(),
-    });
+    const proformaNo = await generateUniqueProformaNumber(supabase, targetBranch, new Date());
 
     const quoteItems = Array.isArray(quote?.quotation_items) ? quote.quotation_items : [];
     const totalAmount = parseFloat(quote?.final_quote_value || 0);
@@ -1218,6 +1254,7 @@ exports.createProformaFromOrderInternal = async (orderId, user = null) => {
             branch_id: targetBranch,
             customer_name: quote?.organizations?.name || 'Client',
             sale_type: 'proforma',
+            is_auto: true,
             status: 'Active PI',
             subtotal,
             tax_amount: taxAmount,

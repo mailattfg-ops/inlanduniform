@@ -248,20 +248,22 @@ async function postInvoiceJournal({ invoice, orgName, userId }) {
     const subtotal = round2(total - tax);
     if (total <= 0) return null;
 
+    const invNo = invoice.invoice_number || invoice.invoice_no || `#${invoice.id}`;
+
     const lines = [
       {
         account_code: '1401',
         debit: total,
         credit: 0,
         contact: orgName || `Customer #${invoice.organization_id}`,
-        description: `Sales Invoice ${invoice.invoice_no}`,
+        description: `Sales Invoice ${invNo}`,
       },
       {
         account_code: '4001',
         debit: 0,
         credit: subtotal > 0 ? subtotal : total,
         contact: orgName || `Customer #${invoice.organization_id}`,
-        description: `Sales Revenue - ${invoice.invoice_no}`,
+        description: `Sales Revenue - ${invNo}`,
       },
     ];
     if (tax > 0 && subtotal > 0) {
@@ -270,7 +272,7 @@ async function postInvoiceJournal({ invoice, orgName, userId }) {
         debit: 0,
         credit: tax,
         contact: orgName || `Customer #${invoice.organization_id}`,
-        description: `Output GST - ${invoice.invoice_no}`,
+        description: `Output GST - ${invNo}`,
       });
     }
 
@@ -278,8 +280,8 @@ async function postInvoiceJournal({ invoice, orgName, userId }) {
       organization_id: invoice.organization_id,
       branch_id: invoice.branch_id || null,
       date: invoice.invoice_date || new Date().toISOString().slice(0, 10),
-      title: `Customer Invoice: ${invoice.invoice_no}`,
-      reference_no: invoice.invoice_no,
+      title: `Customer Invoice: ${invNo}`,
+      reference_no: invNo,
       source_type: 'Invoice',
       source_id: invoice.id,
       notes: 'Auto-posted on Customer Invoice creation',

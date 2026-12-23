@@ -28,7 +28,7 @@ function formatBatchLumpNo(batchNo, index) {
 }
 
 function normalizeLumpDetails(item, batchNo) {
-  const packMode = ['lump', 'packet', 'roll', 'unit'].includes(item.pack_mode)
+  const packMode = ['lump', 'packet', 'roll', 'box', 'unit'].includes(item.pack_mode)
     ? item.pack_mode
     : item.item_type === 'fabric'
       ? 'lump'
@@ -701,6 +701,7 @@ exports.approve = async (req, res) => {
 
     if (vendor_bill_amount === undefined || vendor_bill_amount === '' || vendor_bill_amount === null) {
       if (!(Number(existing.vendor_bill_amount) > 0)) {
+        await releaseClaim();
         return res.status(400).json({ error: 'Actual vendor bill amount is required for approval.' });
       }
     }
@@ -711,6 +712,7 @@ exports.approve = async (req, res) => {
         : round2(existing.vendor_bill_amount);
 
     if (!(finalBillAmount > 0)) {
+      await releaseClaim();
       return res.status(400).json({ error: 'Actual vendor bill amount must be greater than 0.' });
     }
 

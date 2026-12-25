@@ -1727,13 +1727,19 @@ exports.createOrganizationJournal = async (req, res) => {
       return res.status(400).json({ error: 'Journal must be balanced! Debits must equal Credits.' });
     }
 
+    // A customer journal is numbered under the customer's branch (fallback: user's branch, then HQ)
+    let jvBranch = null;
+    if (!(journal_no && journal_no.trim())) {
+      const { data: jvOrg } = await supabase.from('organizations').select('branch_id').eq('id', id).maybeSingle();
+      jvBranch = jvOrg?.branch_id || req.user?.branchId || 1;
+    }
     const finalJournalNo = journal_no && journal_no.trim()
       ? journal_no.trim()
       : await generateNextDocumentNumber(supabase, {
           prefix: 'JV',
           table: 'journal_entries',
           column: 'journal_no',
-          branch: req.user?.branchId || 1,
+          branch: jvBranch,
           date: date || new Date()
         });
 

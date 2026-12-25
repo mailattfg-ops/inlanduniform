@@ -69,7 +69,7 @@ exports.createDeliveryChallan = async (req, res) => {
             });
         }
 
-        // Generate DC Number: DC-IU[Branch NO]-[FY]/[MM][seq]
+        // Generate DC Number: DC[Branch NO]-[FY][MM][seq], e.g. DC01-261205
         const dc_no = await generateNextDocumentNumber(supabase, {
             prefix: 'DC',
             table: 'delivery_challans',

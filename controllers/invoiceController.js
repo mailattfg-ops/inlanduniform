@@ -1,5 +1,5 @@
 const supabase = require('../config/supabase');
-const { generateNextDocumentNumber } = require('../utils/documentNumberGenerator');
+const { generateNextDocumentNumber, parseDocumentNumber, formatDocumentNumber, extractBranchNo } = require('../utils/documentNumberGenerator');
 
 // Safe helper to convert any date-like input (YYYY-MM-DD string, Date object, ISO string)
 // to a local midnight Date object without timezone shifting bugs.
@@ -146,31 +146,34 @@ async function generateUniqueProformaNumber(supabase, branch, date) {
         branch,
         date
     });
-    const match = String(invCandidate).match(/^(PR-IU\d+-\d+\/\d{2})(\d{2,})(.*)$/);
-    if (!match) return invCandidate;
+    // Keep the proforma serial ahead of this branch's quotation serial for the month,
+    // so a PR never reuses a number that a QT of the same branch/month already has.
+    const parsed = parseDocumentNumber(invCandidate);
+    if (!parsed) return invCandidate;
 
-    const prPrefix = match[1];
-    const qtPrefix = prPrefix.replace(/^PR-/, 'QT-');
-    const invSeq = parseInt(match[2], 10) || 1;
-
-    const { data: qtRows } = await supabase
-        .from('quotations')
-        .select('quotation_no')
-        .ilike('quotation_no', `${qtPrefix}%`);
+    const qtBases = [
+        `QT${parsed.branchNo}-${parsed.yy}${parsed.mm}`,                 // new format
+        `QT-IU${extractBranchNo(branch || 1)}-${parsed.yy}/${parsed.mm}` // older quotations this month
+    ];
 
     let maxQtSeq = 0;
-    for (const q of qtRows || []) {
-        const qNo = String(q.quotation_no || '');
-        const rest = qNo.slice(qtPrefix.length);
-        const m = rest.match(/^(\d{2,})/);
-        if (m) {
-            const n = parseInt(m[1], 10);
-            if (!Number.isNaN(n) && n > maxQtSeq) maxQtSeq = n;
+    for (const qtBase of qtBases) {
+        const { data: qtRows } = await supabase
+            .from('quotations')
+            .select('quotation_no')
+            .ilike('quotation_no', `${qtBase}%`);
+        for (const q of qtRows || []) {
+            const rest = String(q.quotation_no || '').toUpperCase().slice(qtBase.length);
+            const m = rest.match(/^(\d{2,})/);
+            if (m) {
+                const n = parseInt(m[1], 10);
+                if (!Number.isNaN(n) && n > maxQtSeq) maxQtSeq = n;
+            }
         }
     }
 
-    const nextSeq = Math.max(invSeq, maxQtSeq + 1);
-    return `${prPrefix}${String(nextSeq).padStart(2, '0')}`;
+    const nextSeq = Math.max(parsed.seq, maxQtSeq + 1);
+    return formatDocumentNumber({ prefix: 'PR', branchNo: parsed.branchNo, date, seq: nextSeq, rev: 1 });
 }
 
 // 1. Create Invoice (Manual retail sale or against sales order)
@@ -221,8 +224,19 @@ exports.createInvoice = async (req, res) => {
 
         const isProforma = sale_type === 'proforma' || req.body.document_type === 'proforma';
 
-        // Generate Invoice Number: INV-IU[Branch NO]-[FY]/[MM][seq] or PR-IU[Branch NO]-[FY]/[MM][seq]
-        const targetBranch = branch_id || req.user?.branchId || 1;
+        // Generate Invoice Number: INV[Branch NO]-[FY][MM][seq] or PR[Branch NO]-[FY][MM][seq]/[rev]
+        // Branch: explicit > the order's > the customer's > the user's > HQ (1).
+        // (Previously an admin with no branch always got HQ, even for a branch customer.)
+        let targetBranch = branch_id || null;
+        if (!targetBranch && order_id) {
+            const { data: ordRow } = await supabase.from('orders').select('branch_id').eq('id', order_id).maybeSingle();
+            targetBranch = ordRow?.branch_id || null;
+        }
+        if (!targetBranch && organization_id) {
+            const { data: orgRow } = await supabase.from('organizations').select('branch_id').eq('id', organization_id).maybeSingle();
+            targetBranch = orgRow?.branch_id || null;
+        }
+        targetBranch = targetBranch || req.user?.branchId || 1;
         const invoice_no = req.body.invoice_number && String(req.body.invoice_number).trim()
             ? String(req.body.invoice_number).trim()
             : isProforma

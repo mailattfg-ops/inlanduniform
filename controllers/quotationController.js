@@ -1360,7 +1360,21 @@ exports.createQuotation = async (req, res) => {
     // Resolve or auto-create variant design numbers for each configured item (including nested products inside sets)
     console.log(`\n================== [CREATE QUOTATION START] ==================`);
     console.log(`[CREATE QUOTATION] Received ${items.length} item(s) to process for organization ${organization_id}`);
-    // Quote number and branch don't depend on the items: work them out while design numbers resolve
+    // Quote number and branch don't depend on the items: work them out while design numbers resolve.
+    // Branch the quote belongs to (drives which BM sees and approves it):
+    // a revision keeps its original's branch; otherwise the creator's branch, else the customer's.
+    const branchPromise = (async () => {
+      const [parentRes, orgRes] = await Promise.all([
+        metrics_summary?.revised_from_id
+          ? supabase.from("quotations").select("branch_id").eq("id", metrics_summary.revised_from_id).maybeSingle()
+          : Promise.resolve({ data: null }),
+        organization_id && !req.user?.branchId
+          ? supabase.from("organizations").select("branch_id").eq("id", organization_id).maybeSingle()
+          : Promise.resolve({ data: null }),
+      ]);
+      return parentRes.data?.branch_id || req.user?.branchId || orgRes.data?.branch_id || null;
+    })();
+
     const quoteNoPromise = (async () => {
       if (quotation_no && quotation_no.trim()) {
         return quotation_no.trim();
@@ -1392,26 +1406,16 @@ exports.createQuotation = async (req, res) => {
         }
       }
 
+      // Number the quote under the same branch it is saved under, so the branch number in
+      // QTnn-... always matches the quote's branch (an admin with no branch used to get 00).
+      const quoteBranch = await branchPromise;
       return generateNextDocumentNumber(supabase, {
         prefix: 'QT',
         table: 'quotations',
         column: 'quotation_no',
-        branch: req.user?.branchId || 1,
+        branch: quoteBranch || null,
         date: new Date()
       });
-    })();
-    // Branch the quote belongs to (drives which BM sees and approves it):
-    // a revision keeps its original's branch; otherwise the creator's branch, else the customer's.
-    const branchPromise = (async () => {
-      const [parentRes, orgRes] = await Promise.all([
-        metrics_summary?.revised_from_id
-          ? supabase.from("quotations").select("branch_id").eq("id", metrics_summary.revised_from_id).maybeSingle()
-          : Promise.resolve({ data: null }),
-        organization_id && !req.user?.branchId
-          ? supabase.from("organizations").select("branch_id").eq("id", organization_id).maybeSingle()
-          : Promise.resolve({ data: null }),
-      ]);
-      return parentRes.data?.branch_id || req.user?.branchId || orgRes.data?.branch_id || null;
     })();
 
     const anyDesignNumberAlreadyExists = await resolveDesignNumbersForItems(items);
@@ -1607,6 +1611,7 @@ exports.createQuotation = async (req, res) => {
         initialRes.error.message,
       );
       // Tier 1: Try without separate cost columns and product_type_id (costs & product info are embedded in size_breakdown & notes)
+      const isIntQtyError = String(initialRes.error.message || "").includes("invalid input syntax for type integer");
       const tier1Items = itemsToInsert.map((it) => {
         const {
           product_type_id,
@@ -1615,6 +1620,13 @@ exports.createQuotation = async (req, res) => {
           labor_cost_per_item,
           ...rest
         } = it;
+        if (isIntQtyError && rest.quantity !== undefined) {
+          const exactQty = Number(rest.quantity || 1);
+          const nextBreakdown = { ...(rest.size_breakdown || {}), decimal_quantity: exactQty };
+          rest.size_breakdown = nextBreakdown;
+          rest.notes = JSON.stringify(nextBreakdown);
+          rest.quantity = Math.max(1, Math.round(exactQty));
+        }
         return rest;
       });
       const t1Res = await supabase.from("quotation_items").insert(tier1Items);
@@ -3492,26 +3504,31 @@ exports.getSharePDF = async (req, res) => {
         `;
       }
 
-      // Extra Charges table (if present and non-zero)
+      // Extra Charges & Discounts table (if present and non-zero)
       let extraChargesHtml = "";
       const extraCharges = Array.isArray(quote.metrics_summary?.extra_charges)
-        ? quote.metrics_summary.extra_charges.filter((ec) => Number(ec.amount || ec.total || 0) > 0)
+        ? quote.metrics_summary.extra_charges.filter((ec) => {
+            const rawAmt = Number(ec.amount || ec.total || ((parseFloat(ec.quantity || 1) || 0) * (parseFloat(ec.rate || 0) || 0)));
+            return rawAmt > 0;
+          })
         : [];
       if (extraCharges.length > 0) {
         const ecRows = extraCharges
           .map((ec) => {
-            const amt = Number(ec.amount || ec.total || 0);
+            const amt = Math.abs(Number(ec.amount || ec.total || ((parseFloat(ec.quantity || 1) || 0) * (parseFloat(ec.rate || 0) || 0))));
+            const isDiscount = ec.charge_type === "discount" || String(ec.label || ec.name || "").toLowerCase().includes("discount");
+            const title = ec.label || ec.name || ec.description || (isDiscount ? "Discount" : "Additional Charge");
             return `
               <tr class="border-b border-gray-100">
-                <td class="py-2 px-4 text-xs font-bold text-gray-800">${ec.name || ec.description || "Additional Charge"}</td>
-                <td class="py-2 px-4 text-xs text-right font-black font-mono text-gray-900">₹ ${fmtINR(amt)}</td>
+                <td class="py-2 px-4 text-xs font-bold ${isDiscount ? "text-emerald-800" : "text-gray-800"}">${title}</td>
+                <td class="py-2 px-4 text-xs text-right font-black font-mono ${isDiscount ? "text-emerald-700" : "text-gray-900"}">${isDiscount ? `- ₹ ${fmtINR(amt)}` : `₹ ${fmtINR(amt)}`}</td>
               </tr>
             `;
           })
           .join("");
         extraChargesHtml = `
           <div class="avoid-break py-3">
-            <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-2">Extra Charges</p>
+            <p class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-2">Extra Charges & Discounts</p>
             <div class="border border-gray-150 rounded-2xl overflow-hidden shadow-sm max-w-md ml-auto">
               <table class="w-full text-left border-collapse">
                 <tbody class="divide-y divide-gray-100">${ecRows}</tbody>
@@ -5123,9 +5140,9 @@ exports.getPreviousSalesOrders = async (req, res) => {
     const { data: ordersData, error: ordErr } = await supabase
       .from("orders")
       .select(
-        "id, order_no, quotation_id, organization_id, status, created_at, quotations(id, quotation_no, title, status, final_quote_value, items, metrics_summary, created_at)"
+        "id, order_no, quotation_id, status, created_at, quotations!inner(id, quotation_no, title, status, final_quote_value, organization_id, metrics_summary, created_at, quotation_items(id))"
       )
-      .eq("organization_id", orgId)
+      .eq("quotations.organization_id", orgId)
       .neq("status", "Cancelled")
       .order("created_at", { ascending: false });
 
@@ -5141,19 +5158,21 @@ exports.getPreviousSalesOrders = async (req, res) => {
         title: q?.title || ord.order_no || `Order #${ord.id}`,
         status: ord.status || q?.status || "Confirmed",
         final_quote_value: q?.final_quote_value || 0,
-        items_count: Array.isArray(q?.items) ? q.items.length : 0,
+        items_count: Array.isArray(q?.quotation_items) ? q.quotation_items.length : 0,
         created_at: ord.created_at || q?.created_at,
       };
     });
 
     // Also include Approved quotations for this org if they don't already have an order row
     const linkedQuoteIds = new Set(results.map((r) => String(r.quotation_id)).filter(Boolean));
-    const { data: approvedQuotes } = await supabase
+    const { data: approvedQuotes, error: aqErr } = await supabase
       .from("quotations")
-      .select("id, quotation_no, title, status, final_quote_value, items, created_at")
+      .select("id, quotation_no, title, status, final_quote_value, created_at, quotation_items(id)")
       .eq("organization_id", orgId)
       .eq("status", "Approved")
       .order("created_at", { ascending: false });
+
+    if (aqErr) throw aqErr;
 
     (approvedQuotes || []).forEach((q) => {
       if (!linkedQuoteIds.has(String(q.id))) {
@@ -5165,7 +5184,7 @@ exports.getPreviousSalesOrders = async (req, res) => {
           title: q.title || q.quotation_no || `Quote #${q.id}`,
           status: q.status,
           final_quote_value: q.final_quote_value || 0,
-          items_count: Array.isArray(q.items) ? q.items.length : 0,
+          items_count: Array.isArray(q.quotation_items) ? q.quotation_items.length : 0,
           created_at: q.created_at,
         });
       }

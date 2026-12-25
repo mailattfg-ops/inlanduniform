@@ -2,10 +2,20 @@ const supabase = require('../config/supabase');
 
 exports.listIndustries = async (req, res) => {
     try {
-        const { data, error } = await supabase
+        let { data, error } = await supabase
             .from('industries')
             .select('*')
+            .order('sort_order', { ascending: true })
             .order('created_at', { ascending: false });
+
+        if (error && String(error.message || '').includes('sort_order')) {
+            const fallback = await supabase
+                .from('industries')
+                .select('*')
+                .order('created_at', { ascending: false });
+            data = fallback.data;
+            error = fallback.error;
+        }
 
         if (error) throw error;
         res.json(data);
@@ -16,12 +26,30 @@ exports.listIndustries = async (req, res) => {
 
 exports.createIndustry = async (req, res) => {
     try {
-        const { name, type } = req.body;
-        const { data, error } = await supabase
+        const { name } = req.body;
+        const { data: maxRow } = await supabase
             .from('industries')
-            .insert([{ name, type }])
+            .select('sort_order')
+            .order('sort_order', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+        const nextOrder = (maxRow?.sort_order || 0) + 1;
+
+        let { data, error } = await supabase
+            .from('industries')
+            .insert([{ name, sort_order: nextOrder }])
             .select()
             .single();
+
+        if (error && String(error.message || '').includes('sort_order')) {
+            const fallback = await supabase
+                .from('industries')
+                .insert([{ name }])
+                .select()
+                .single();
+            data = fallback.data;
+            error = fallback.error;
+        }
 
         if (error) {
             if (error.code === '23505') {
@@ -38,11 +66,11 @@ exports.createIndustry = async (req, res) => {
 exports.updateIndustry = async (req, res) => {
     try {
         const { id } = req.params;
-        const { name, type } = req.body;
+        const { name } = req.body;
         
         const { data, error } = await supabase
             .from('industries')
-            .update({ name, type })
+            .update({ name })
             .eq('id', id)
             .select()
             .single();
@@ -54,6 +82,23 @@ exports.updateIndustry = async (req, res) => {
             throw error;
         }
         res.json({ success: true, data });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+exports.reorderIndustries = async (req, res) => {
+    try {
+        const orderedIds = Array.isArray(req.body?.ordered_ids) ? req.body.ordered_ids : [];
+        if (orderedIds.length === 0) {
+            return res.status(400).json({ error: 'ordered_ids array is required' });
+        }
+        await Promise.all(
+            orderedIds.map((id, idx) =>
+                supabase.from('industries').update({ sort_order: idx + 1 }).eq('id', Number(id))
+            )
+        );
+        res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

@@ -1,4 +1,4 @@
-const { formatDocumentNumber } = require('./documentNumberGenerator');
+const { formatDocumentNumber, parseDocumentNumber, resolveBranchNo } = require('./documentNumberGenerator');
 
 const FINAL_SO_STATUSES = [
   'Corporate Accepted',
@@ -13,16 +13,23 @@ function isFinalSalesOrderStatus(status) {
 }
 
 /**
- * Extracts the 2-digit monthly serial from an order number like SO-IU01-26/1203
- * so its EXP vouchers follow the matching sequence (EXP-IU01-26/1203/01..03).
+ * Builds the EXP voucher base from the SO number so the vouchers share its
+ * branch, period and serial:
+ *   SO01-261203       -> EXP01-261203      (vouchers /01../03)
+ *   SO-IU01-26/1203   -> EXP-IU01-26/1203  (legacy orders keep the legacy style)
  */
-function extractOrderSeq(orderNo, fallbackSeq = 1) {
-  const match = String(orderNo || '').match(/\/\d{2}(\d+)/);
-  if (match && match[1]) {
-    const parsed = parseInt(match[1], 10);
-    if (!isNaN(parsed) && parsed > 0) return parsed;
+async function buildExpenseBase(supabase, order, quotation, refDate) {
+  const parsed = parseDocumentNumber(order.order_no);
+  const seq2 = parsed ? String(parsed.seq).padStart(2, '0') : '';
+  if (parsed && parsed.format === 'new') {
+    return `EXP${parsed.branchNo}-${parsed.yy}${parsed.mm}${seq2}`;
   }
-  return fallbackSeq;
+  if (parsed && parsed.format === 'legacy') {
+    return `EXP-IU${parsed.branchNo}-${parsed.yy}/${parsed.mm}${seq2}`;
+  }
+  const branch = order.branch_id || quotation?.branch_id || null;
+  const branchNo = await resolveBranchNo(supabase, branch);
+  return formatDocumentNumber({ prefix: 'EXP', branchNo, date: refDate, seq: order.id || 1 });
 }
 
 /**
@@ -102,12 +109,7 @@ async function recordFinalSalesOrderExpenses({ supabase, order, quotation = null
     const opsExp = round2(totalExp > 0 ? totalExp * 0.15 : ordVal * 0.08);
 
     const refDate = order.created_at || new Date().toISOString();
-    const baseExpNo = formatDocumentNumber({
-      prefix: 'EXP',
-      branch: order.branch_id || q?.branch_id || 1,
-      date: refDate,
-      seq: extractOrderSeq(order.order_no, order.id)
-    });
+    const baseExpNo = await buildExpenseBase(supabase, order, q, refDate);
 
     const quoteTitle = q?.title || 'Client Uniforms';
     const baseDetails = {

@@ -114,20 +114,40 @@ exports.createBranch = async (req, res) => {
         }
 
         // Auto-generate branch code if left blank
+        // Branch tier uses the BR01, BR02 ... series (the number is used in document numbers).
+        // HQ and Factory keep their existing code style.
+        const isBranchTier = tier !== 'Corporate' && tier !== 'Factory';
         let finalCode = (code || '').trim().toUpperCase();
+        if (isBranchTier && finalCode) {
+            const m = finalCode.match(/^BR-?0*(\d{1,2})$/);
+            if (!m || parseInt(m[1], 10) < 1) {
+                return res.status(400).json({ error: `Branch code must follow the BR01, BR02 ... series (got '${finalCode}'). Leave blank to auto-generate.` });
+            }
+            finalCode = `BR${String(parseInt(m[1], 10)).padStart(2, '0')}`;
+        }
         if (!finalCode) {
-            const tierPrefix = tier === 'Corporate' ? 'HQ' : tier === 'Factory' ? 'FACT' : 'BR';
             const { data: existingBranches } = await supabase
                 .from('branches')
                 .select('code');
 
             const existingCodes = new Set((existingBranches || []).map(b => (b.code || '').toUpperCase()));
-            let counter = 1;
-            do {
-                finalCode = `${tierPrefix}-${String(counter).padStart(3, '0')}`;
-                counter++;
-            } while (existingCodes.has(finalCode));
-        } else {
+            if (isBranchTier) {
+                let maxNo = 0;
+                for (const c of existingCodes) {
+                    const m = c.match(/^BR-?0*(\d+)$/);
+                    if (m) maxNo = Math.max(maxNo, parseInt(m[1], 10));
+                }
+                finalCode = `BR${String(maxNo + 1).padStart(2, '0')}`;
+            } else {
+                const tierPrefix = tier === 'Corporate' ? 'HQ' : 'FACT';
+                let counter = 1;
+                do {
+                    finalCode = `${tierPrefix}-${String(counter).padStart(3, '0')}`;
+                    counter++;
+                } while (existingCodes.has(finalCode));
+            }
+        }
+        {
             const { data: existingBranch } = await supabase
                 .from('branches')
                 .select('id')

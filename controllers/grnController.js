@@ -605,8 +605,28 @@ exports.reject = async (req, res) => {
 exports.approve = async (req, res) => {
   let claimed = false;
   let stockCredited = false;
-  const releaseClaim = () =>
-    supabase.from('grns').update({ stock_posted: false }).eq('id', req.params.id).neq('status', 'Approved');
+  // Supabase returns errors instead of throwing, so check the result: a failed release
+  // would leave the GRN locked (stock_posted = true) with nothing posted.
+  const releaseClaim = async () => {
+    const { error } = await supabase
+      .from('grns')
+      .update({ stock_posted: false })
+      .eq('id', req.params.id)
+      .neq('status', 'Approved');
+    if (error) {
+      console.error(`[GRN] Could not release approval lock for GRN ${req.params.id}:`, error.message);
+      return false;
+    }
+    return true;
+  };
+  const rejectAndRelease = async (message) => {
+    const released = await releaseClaim();
+    return res.status(400).json({
+      error: released
+        ? message
+        : `${message} (The GRN could not be unlocked automatically; please contact an administrator.)`,
+    });
+  };
   try {
     const { id } = req.params;
     const { data: existing, error: fetchErr } = await supabase
@@ -657,63 +677,68 @@ exports.approve = async (req, res) => {
         : existing.vendor_invoice_no;
 
     if (!effectiveInvoiceNo) {
-      await releaseClaim();
-      return res.status(400).json({ error: 'Vendor Bill / Invoice No is required to add a Purchase Bill.' });
+      return rejectAndRelease('Vendor Bill / Invoice No is required to add a Purchase Bill.');
     }
 
     const freight = freight_charges !== undefined ? round2(parseFloat(freight_charges || 0)) : round2(existing.freight_charges);
     const other = other_charges !== undefined ? round2(parseFloat(other_charges || 0)) : round2(existing.other_charges);
 
-    let itemsToPost = [];
+    // Run every check BEFORE writing anything, so a rejected approval leaves the GRN untouched.
+    const billMissing = vendor_bill_amount === undefined || vendor_bill_amount === '' || vendor_bill_amount === null;
+    if (billMissing && !(Number(existing.vendor_bill_amount) > 0)) {
+      return rejectAndRelease('Actual vendor bill amount is required for approval.');
+    }
+    const finalBillAmount = billMissing
+      ? round2(existing.vendor_bill_amount)
+      : round2(parseFloat(vendor_bill_amount));
+    if (!(finalBillAmount > 0)) {
+      return rejectAndRelease('Actual vendor bill amount must be greater than 0.');
+    }
+
+    const { data: curItems, error: curErr } = await supabase
+      .from('grn_items')
+      .select('*')
+      .eq('grn_id', id)
+      .order('id', { ascending: true });
+    if (curErr) throw curErr;
+
+    let itemsToPost = curItems || [];
     let subtotalAmount = round2(existing.subtotal_amount);
     let totalTaxAmount = round2(existing.tax_amount);
+    let norm = null;
 
     if (Array.isArray(bodyItems) && bodyItems.length > 0) {
-      const norm = normalizeGrnItems(bodyItems, effectiveInvoiceNo, existing.grn_number);
+      norm = normalizeGrnItems(bodyItems, effectiveInvoiceNo, existing.grn_number);
       if (norm.normalized.length === 0) {
-        await releaseClaim();
-        return res.status(400).json({ error: 'At least one valid GRN item is required for approval.' });
+        return rejectAndRelease('At least one valid GRN item is required for approval.');
       }
+    } else if (itemsToPost.length === 0) {
+      return rejectAndRelease('Cannot approve an empty GRN.');
+    }
+
+    if (norm) {
       subtotalAmount = norm.subtotalAmount;
       totalTaxAmount = norm.totalTaxAmount;
 
-      await supabase.from('grn_items').delete().eq('grn_id', id);
+      // Insert the edited items first, then remove only the old rows. If the insert
+      // fails, the original items are still there (previously they were deleted first
+      // and a failed insert left the GRN with no items).
+      const oldIds = itemsToPost.map((it) => it.id);
       const { data: insItems, error: insErr } = await supabase
         .from('grn_items')
         .insert(norm.normalized.map((it) => ({ ...it, grn_id: Number(id) })))
         .select();
       if (insErr) throw insErr;
-      itemsToPost = insItems || [];
-    } else {
-      const { data: curItems, error: curErr } = await supabase
-        .from('grn_items')
-        .select('*')
-        .eq('grn_id', id)
-        .order('id', { ascending: true });
-      if (curErr) throw curErr;
-      itemsToPost = curItems || [];
-    }
-
-    if (itemsToPost.length === 0) {
-      await releaseClaim();
-      return res.status(400).json({ error: 'Cannot approve an empty GRN.' });
-    }
-
-    if (vendor_bill_amount === undefined || vendor_bill_amount === '' || vendor_bill_amount === null) {
-      if (!(Number(existing.vendor_bill_amount) > 0)) {
-        await releaseClaim();
-        return res.status(400).json({ error: 'Actual vendor bill amount is required for approval.' });
+      if (oldIds.length > 0) {
+        const { error: delErr } = await supabase.from('grn_items').delete().in('id', oldIds);
+        if (delErr) {
+          // Roll back the new rows so the GRN isn't left with both sets of items.
+          const newIds = (insItems || []).map((it) => it.id);
+          if (newIds.length > 0) await supabase.from('grn_items').delete().in('id', newIds);
+          throw delErr;
+        }
       }
-    }
-
-    const finalBillAmount =
-      vendor_bill_amount !== undefined && vendor_bill_amount !== '' && vendor_bill_amount !== null
-        ? round2(parseFloat(vendor_bill_amount))
-        : round2(existing.vendor_bill_amount);
-
-    if (!(finalBillAmount > 0)) {
-      await releaseClaim();
-      return res.status(400).json({ error: 'Actual vendor bill amount must be greater than 0.' });
+      itemsToPost = insItems || [];
     }
 
     // 1. Build lump / packet / roll wise batch rows

@@ -203,7 +203,7 @@ exports.recordPayment = async (req, res) => {
             }
         }
 
-        // Generate Customer Payment voucher number: CP-IU[Branch NO]-[FY]/[MM][seq]
+        // Generate Customer Payment voucher number: CP[Branch NO]-[FY][MM][seq], e.g. CP01-261203
         const branchForPayment = targetInvoice?.branch_id || quotation?.branch_id || req.user?.branchId || 1;
         const voucher_no = await generateNextDocumentNumber(supabase, {
             prefix: 'CP',

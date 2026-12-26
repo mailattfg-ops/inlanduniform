@@ -2325,7 +2325,10 @@ exports.purchaseOrders = {
 // PRD M7.6 & M12.5: Barcode & Item Code Real-Time Lookup for Counter Sales & Invoicing
 exports.lookupItem = async (req, res) => {
   try {
-    const { code, branch_id, type, id, batch_id } = req.query;
+    const { code, branch_id, type, id, batch_id, viewer_branch_id } = req.query;
+    const viewerBranchId = req.user?.branchId
+      ? Number(req.user.branchId)
+      : (viewer_branch_id ? Number(viewer_branch_id) : null);
 
     // 0. Direct Inventory Batch QR lookup (?batch_id=...)
     if (batch_id) {
@@ -2358,27 +2361,29 @@ exports.lookupItem = async (req, res) => {
       const mergeBranchStock = (bInvRows = [], invBalRows = []) => {
         const byBranch = new Map();
         for (const r of bInvRows || []) {
+          const bId = Number(r.branch_id);
+          const canSeeRes = Boolean(viewerBranchId && bId === viewerBranchId);
           const key = `${r.branch_id}::${r.size || ""}`;
           byBranch.set(key, {
             branch_id: r.branch_id,
             size: r.size || "",
             quantity: Number(r.quantity || 0),
             open_qty: Number(r.quantity || 0),
-            reserved_qty: Number(r.reserved_quantity || 0),
-            committed_qty: 0,
+            reserved_qty: canSeeRes ? Number(r.reserved_quantity || 0) : 0,
             branches: r.branches || null,
           });
         }
         for (const b of invBalRows || []) {
           if (b.branches?.is_factory) continue;
+          const bId = Number(b.branch_id);
+          const canSeeRes = Boolean(viewerBranchId && bId === viewerBranchId);
           const key = `${b.branch_id}::${b.size || ""}`;
           byBranch.set(key, {
             branch_id: b.branch_id,
             size: b.size || "",
             quantity: Number(b.open_qty || 0),
             open_qty: Number(b.open_qty || 0),
-            reserved_qty: Number(b.reserved_qty || 0),
-            committed_qty: Number(b.committed_qty || 0),
+            reserved_qty: canSeeRes ? Number(b.reserved_qty || 0) : 0,
             branches: b.branches || null,
           });
         }

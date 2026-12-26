@@ -408,28 +408,150 @@ exports.updateBranchUserReporting = async (req, res) => {
     }
 };
 
-// 5. Separate Branch Stock & Inventory
+// 5. Separate Branch Stock & Inventory (3-Tier Open / Reserved / Committed + legacy branch_inventory)
 exports.getBranchInventory = async (req, res) => {
     try {
         const { branchId } = req.params;
-        const { item_type } = req.query;
+        const { item_type, include_allocations } = req.query;
         const isAdmin = isGlobalAdmin(req.user);
-        const userBranchId = req.user?.branchId;
+        const userBranchId = req.user?.branchId ? Number(req.user.branchId) : null;
 
-        let query = supabase.from('branch_inventory').select('*');
+        // Non-admin branch users without an assigned branch see nothing (prevent cross-branch leak)
+        if (!isAdmin && !userBranchId) {
+            return res.json(include_allocations === 'true' ? { items: [], committed_allocations: [] } : []);
+        }
 
-        const targetBranchId = (!isAdmin && userBranchId) ? userBranchId : (branchId !== 'all' ? branchId : null);
+        const targetBranchId = !isAdmin
+            ? userBranchId
+            : (branchId && branchId !== 'all' ? Number(branchId) : null);
+
+        let balQuery = supabase
+            .from('inventory_balances')
+            .select('*, branches(id, name, code, is_hq, is_factory)');
+        let invQuery = supabase.from('branch_inventory').select('*');
+        const branchListQuery = supabase.from('branches').select('id, name, code, is_factory');
 
         if (targetBranchId) {
-            query = query.eq('branch_id', targetBranchId);
+            balQuery = balQuery.eq('branch_id', targetBranchId);
+            invQuery = invQuery.eq('branch_id', targetBranchId);
         }
-        if (item_type) {
-            query = query.eq('item_type', item_type);
+        if (item_type && item_type !== 'all') {
+            balQuery = balQuery.eq('item_type', item_type);
+            invQuery = invQuery.eq('item_type', item_type);
         }
 
-        const { data, error } = await query.order('item_name', { ascending: true });
-        if (error && error.code !== 'PGRST116') throw error;
-        res.json(data || []);
+        const promises = [balQuery, invQuery, branchListQuery];
+        if (include_allocations === 'true') {
+            let allocQuery = supabase
+                .from('stock_allocations')
+                .select('*, branches(id, name, code, is_hq, is_factory)')
+                .eq('allocation_type', 'COMMITTED')
+                .eq('status', 'ACTIVE')
+                .order('created_at', { ascending: false });
+            if (targetBranchId) {
+                allocQuery = allocQuery.eq('branch_id', targetBranchId);
+            }
+            promises.push(allocQuery);
+        }
+
+        const [balRes, invRes, branchesRes, allocRes] = await Promise.all(promises);
+        if (balRes.error && !String(balRes.error.message || '').toLowerCase().includes('inventory_balances')) {
+            throw balRes.error;
+        }
+        if (invRes.error && invRes.error.code !== 'PGRST116') throw invRes.error;
+
+        const branchMap = new Map((branchesRes.data || []).map((b) => [Number(b.id), b]));
+        const balRows = (balRes.data || []).filter((r) => !r.branches || !isFactoryUnit(r.branches));
+        const invRows = (invRes.data || []).filter((r) => {
+            const b = branchMap.get(Number(r.branch_id));
+            return !b || !isFactoryUnit(b);
+        });
+
+        const makeKey = (branchIdVal, iType, pId, fId, tId, iName, sz) => {
+            const idPart = pId ? `p:${pId}` : fId ? `f:${fId}` : tId ? `t:${tId}` : `n:${String(iName || '').trim().toLowerCase()}`;
+            return `${branchIdVal}::${String(iType || '').toLowerCase()}::${idPart}::${String(sz || '').trim().toLowerCase()}`;
+        };
+
+        const merged = new Map();
+
+        for (const row of invRows) {
+            const bId = Number(row.branch_id);
+            const bInfo = branchMap.get(bId);
+            const key = makeKey(bId, row.item_type, null, null, null, row.item_name, row.size);
+            // Also index by item_id if present so inventory_balances can match by FK or name
+            const openQty = Number(row.quantity || 0);
+            const resQty = Number(row.reserved_quantity || 0);
+            merged.set(key, {
+                id: `inv-${row.id}`,
+                branch_id: bId,
+                branch_name: bInfo?.name || `Branch #${bId}`,
+                branch_code: bInfo?.code || '',
+                item_type: row.item_type,
+                item_id: row.item_id || null,
+                item_name: row.item_name,
+                item_code: row.item_code || '',
+                size: row.size || '',
+                unit: row.unit || (row.item_type === 'fabric' ? 'Meters' : 'Pcs'),
+                quantity: openQty,
+                open_qty: openQty,
+                reserved_qty: resQty,
+                committed_qty: 0,
+                low_stock_threshold: Number(row.low_stock_threshold || 10),
+                updated_at: row.updated_at,
+            });
+        }
+
+        for (const bal of balRows) {
+            const bId = Number(bal.branch_id);
+            const bInfo = bal.branches || branchMap.get(bId);
+            const nameKey = makeKey(bId, bal.item_type, null, null, null, bal.item_name, bal.size);
+            const fkKey = makeKey(bId, bal.item_type, bal.product_id, bal.fabric_id, bal.trim_id, bal.item_name, bal.size);
+            const existing = merged.get(fkKey) || merged.get(nameKey);
+            if (existing && nameKey !== fkKey) merged.delete(nameKey);
+
+            const openQty = Number(bal.open_qty || 0);
+            const resQty = Number(bal.reserved_qty || 0);
+            const comQty = Number(bal.committed_qty || 0);
+
+            merged.set(fkKey, {
+                id: `bal-${bal.id}`,
+                balance_id: bal.id,
+                branch_id: bId,
+                branch_name: bInfo?.name || `Branch #${bId}`,
+                branch_code: bInfo?.code || '',
+                item_type: bal.item_type || 'product',
+                product_id: bal.product_id || null,
+                fabric_id: bal.fabric_id || null,
+                trim_id: bal.trim_id || null,
+                item_name: bal.item_name,
+                item_code: existing?.item_code || '',
+                size: bal.size || '',
+                unit: bal.uom || existing?.unit || (bal.item_type === 'fabric' ? 'Meters' : 'Pcs'),
+                quantity: openQty,
+                open_qty: openQty,
+                reserved_qty: resQty,
+                committed_qty: comQty,
+                low_stock_threshold: existing?.low_stock_threshold || 10,
+                updated_at: bal.updated_at || existing?.updated_at,
+            });
+        }
+
+        const items = Array.from(merged.values()).sort((a, b) =>
+            String(a.item_name || '').localeCompare(String(b.item_name || ''))
+        );
+
+        if (include_allocations === 'true') {
+            const committedAllocations = (allocRes?.data || [])
+                .filter((a) => !a.branches || !isFactoryUnit(a.branches))
+                .map((a) => ({
+                    ...a,
+                    branch_name: a.branches?.name || branchMap.get(Number(a.branch_id))?.name || `Branch #${a.branch_id}`,
+                    branch_code: a.branches?.code || branchMap.get(Number(a.branch_id))?.code || '',
+                }));
+            return res.json({ items, committed_allocations: committedAllocations });
+        }
+
+        res.json(items);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

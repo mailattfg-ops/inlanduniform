@@ -1023,7 +1023,30 @@ exports.getInvoiceById = async (req, res) => {
         );
 
         const orderNo = invoice.orders?.order_no || null;
-        const customerProfile = invoice.organizations || invoice.orders?.quotations?.organizations || null;
+        let fromBranch = null;
+        let toBranch = null;
+        if (invoice.is_stock_transfer || invoice.sale_type === 'stock_transfer' || invoice.from_branch_id || invoice.to_branch_id) {
+            const branchIds = [invoice.from_branch_id, invoice.to_branch_id].filter(Boolean);
+            if (branchIds.length > 0) {
+                const { data: bRows } = await supabase
+                    .from('branches')
+                    .select('id, name, code, is_hq, address, contact_number, email')
+                    .in('id', branchIds);
+                const bMap = new Map((bRows || []).map((b) => [Number(b.id), b]));
+                if (invoice.from_branch_id) fromBranch = bMap.get(Number(invoice.from_branch_id)) || null;
+                if (invoice.to_branch_id) toBranch = bMap.get(Number(invoice.to_branch_id)) || null;
+            }
+        }
+
+        const branchCustomer = toBranch ? {
+            name: toBranch.code ? `${toBranch.name} (${toBranch.code})` : toBranch.name,
+            address: toBranch.address || '',
+            contact_number: toBranch.contact_number || '',
+            phone: toBranch.contact_number || '',
+            email: toBranch.email || '',
+        } : null;
+
+        const customerProfile = invoice.organizations || invoice.orders?.quotations?.organizations || branchCustomer || null;
 
         res.json({
             ...invoice,
@@ -1035,8 +1058,10 @@ exports.getInvoiceById = async (req, res) => {
             due_amount: remainingDue,
             remaining_amount: remainingDue,
             order_no: orderNo,
+            from_branch: fromBranch,
+            to_branch: toBranch,
             customer: customerProfile,
-            organizations: customerProfile,
+            organizations: invoice.organizations || null,
             customer_name: customerProfile?.name || invoice.customer_name || 'Bulk Order Client',
             subtotal: invoice.subtotal !== undefined ? invoice.subtotal : (parseFloat(invoice.total_amount || 0) - parseFloat(invoice.tax_amount || 0)),
             ...dueInfo

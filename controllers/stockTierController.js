@@ -1,6 +1,13 @@
 const supabase = require('../config/supabase');
 const { isHqOrAdminUser, applyBranchPricingToRecord, isFactoryUnit, assertWarehouseBranch, getHqWarehouseBranchId } = require('../utils/branchAccess');
 
+// Fabric and trim ids are UUIDs; Number(uuid) used to be NaN, which broke every Open-stock
+// lookup/insert for fabrics and trims. See utils/tierIds.js (id as text after migration
+// 20261226; falls back to item-name matching while the columns are still BIGINT).
+const { tierIdValue, isIdTypeError } = require('../utils/tierIds');
+const sameId = (a, b) => a !== null && a !== undefined && b !== null && b !== undefined && String(a) === String(b);
+const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+
 /**
  * Sync existing stock from branch_inventory, fabrics, trims, and product_stocks
  * into inventory_balances (only creating missing rows so reserved/committed deductions are preserved).
@@ -22,7 +29,6 @@ async function syncExistingInventoryToOpenStock() {
       }
     }
 
-    const hqBranchId = await getHqWarehouseBranchId();
     const { data: allBranches } = await supabase.from('branches').select('*');
     const branchMap = new Map((allBranches || []).map((b) => [Number(b.id), b]));
 
@@ -34,10 +40,10 @@ async function syncExistingInventoryToOpenStock() {
       const br = branchMap.get(Number(row.branch_id));
       if (!row.branch_id || (br && isFactoryUnit(br))) continue;
       const tierType = row.item_type === 'fabric' ? 'fabric' : row.item_type === 'trim' ? 'trim' : 'product';
-      const numericId = row.item_id && /^\d+$/.test(String(row.item_id)) ? Number(row.item_id) : null;
+      const idVal = tierIdValue(tierType, row.item_id);
       const itemNameClean = (row.item_name || `Item #${row.item_id}`).trim();
       const sizeVal = row.size || '';
-      const idKey = `${row.branch_id}|${tierType}|${numericId || itemNameClean}|${sizeVal}`;
+      const idKey = `${row.branch_id}|${tierType}|${idVal ?? itemNameClean}|${sizeVal}`;
       const nameKey = `NAME|${row.branch_id}|${tierType}|${itemNameClean.toLowerCase()}|${sizeVal}`;
       if (existingKeys.has(idKey) || existingKeys.has(nameKey)) continue;
       existingKeys.add(idKey);
@@ -45,9 +51,9 @@ async function syncExistingInventoryToOpenStock() {
       toInsert.push({
         branch_id: Number(row.branch_id),
         item_type: tierType,
-        product_id: tierType === 'product' ? numericId : null,
-        fabric_id: tierType === 'fabric' ? numericId : null,
-        trim_id: tierType === 'trim' ? numericId : null,
+        product_id: tierType === 'product' ? idVal : null,
+        fabric_id: tierType === 'fabric' ? idVal : null,
+        trim_id: tierType === 'trim' ? idVal : null,
         item_name: itemNameClean,
         size: sizeVal,
         open_qty: Number(row.quantity || 0),
@@ -57,68 +63,17 @@ async function syncExistingInventoryToOpenStock() {
       });
     }
 
-    // 2. Sync central fabrics / trims / product_stocks under HQ Central Warehouse
-    if (hqBranchId) {
-      const [{ data: fabs }, { data: trms }, { data: pStocks }] = await Promise.all([
-        supabase.from('fabrics').select('id, name, brand_name, quantity, cost_per_meter').gt('quantity', 0),
-        supabase.from('trims').select('id, name, quantity, cost_per_unit').gt('quantity', 0),
-        supabase.from('product_stocks').select('product_id, size, quantity, products(id, name, selling_price, cost_price)').gt('quantity', 0),
-      ]);
-
-      for (const f of fabs || []) {
-        const key = `${hqBranchId}|fabric|${f.id}|`;
-        if (existingKeys.has(key)) continue;
-        existingKeys.add(key);
-        toInsert.push({
-          branch_id: hqBranchId,
-          item_type: 'fabric',
-          fabric_id: f.id,
-          item_name: [f.brand_name, f.name].filter(Boolean).join(' ') || `Fabric #${f.id}`,
-          size: '',
-          open_qty: Number(f.quantity || 0),
-          reserved_qty: 0,
-          committed_qty: 0,
-          unit_price: Number(f.cost_per_meter || 0),
-        });
-      }
-
-      for (const t of trms || []) {
-        const key = `${hqBranchId}|trim|${t.id}|`;
-        if (existingKeys.has(key)) continue;
-        existingKeys.add(key);
-        toInsert.push({
-          branch_id: hqBranchId,
-          item_type: 'trim',
-          trim_id: t.id,
-          item_name: t.name || `Trim #${t.id}`,
-          size: '',
-          open_qty: Number(t.quantity || 0),
-          reserved_qty: 0,
-          committed_qty: 0,
-          unit_price: Number(t.cost_per_unit || 0),
-        });
-      }
-
-      for (const ps of pStocks || []) {
-        const key = `${hqBranchId}|product|${ps.product_id}|${ps.size || ''}`;
-        if (existingKeys.has(key)) continue;
-        existingKeys.add(key);
-        toInsert.push({
-          branch_id: hqBranchId,
-          item_type: 'product',
-          product_id: ps.product_id,
-          item_name: ps.products?.name || `Product #${ps.product_id}`,
-          size: ps.size || '',
-          open_qty: Number(ps.quantity || 0),
-          reserved_qty: 0,
-          committed_qty: 0,
-          unit_price: Number(ps.products?.selling_price || ps.products?.cost_price || 0),
-        });
-      }
-    }
+    // 2. (Removed) The catalog totals in fabrics / trims / product_stocks are the SUM of all
+    //    branches' stock (GRN approval adds to both), so copying them into HQ's Open stock
+    //    double-counted every branch's stock under HQ. branch_inventory (step 1) is the
+    //    per-branch source of truth.
 
     if (toInsert.length > 0) {
-      await supabase.from('inventory_balances').insert(toInsert);
+      let { error: insErr } = await supabase.from('inventory_balances').insert(toInsert);
+      if (insErr && isIdTypeError(insErr)) {
+        ({ error: insErr } = await supabase.from('inventory_balances').insert(toInsert.map((r) => ({ ...r, fabric_id: null, trim_id: null }))));
+      }
+      if (insErr) console.error('[StockTier] Open stock sync insert failed:', insErr.message);
     }
   } catch (syncErr) {
     console.warn('[StockTier] syncExistingInventoryToOpenStock warning:', syncErr.message);
@@ -319,18 +274,28 @@ async function _disabledAdjustOpenStock(req, res) {
       return res.status(400).json({ error: 'item_name and non-zero qty are required.' });
     }
 
-    let q = supabase
+    const prodNum = tierIdValue('product', product_id);
+    let fabNum = tierIdValue('fabric', fabric_id);
+    let trimNum = tierIdValue('trim', trim_id);
+    const baseQ = () => supabase
       .from('inventory_balances')
       .select('*')
       .eq('branch_id', targetBranchId)
       .eq('item_type', item_type)
       .eq('size', size || '');
-    if (product_id) q = q.eq('product_id', Number(product_id));
-    else if (fabric_id) q = q.eq('fabric_id', Number(fabric_id));
-    else if (trim_id) q = q.eq('trim_id', Number(trim_id));
-    else q = q.eq('item_name', item_name);
-
-    const { data: existing } = await q.maybeSingle();
+    let existing = null;
+    const idFilter = prodNum !== null ? ['product_id', prodNum] : fabNum !== null ? ['fabric_id', fabNum] : trimNum !== null ? ['trim_id', trimNum] : null;
+    if (idFilter) {
+      const r = await baseQ().eq(idFilter[0], idFilter[1]).limit(1).maybeSingle();
+      if (r.error && isIdTypeError(r.error)) { fabNum = null; trimNum = null; } // column still BIGINT: match by name
+      else if (r.error) throw r.error;
+      else existing = r.data;
+    }
+    if (!existing) {
+      const r = await baseQ().ilike('item_name', String(item_name).trim()).limit(1).maybeSingle();
+      if (r.error) throw r.error;
+      existing = r.data;
+    }
 
     if (existing) {
       const nextOpen = Math.max(0, Number(existing.open_qty || 0) + addQty);
@@ -348,23 +313,23 @@ async function _disabledAdjustOpenStock(req, res) {
       return res.json(updated);
     }
 
-    const { data: created, error } = await supabase
-      .from('inventory_balances')
-      .insert([{
-        branch_id: targetBranchId,
-        item_type,
-        product_id: product_id ? Number(product_id) : null,
-        fabric_id: fabric_id ? Number(fabric_id) : null,
-        trim_id: trim_id ? Number(trim_id) : null,
-        item_name,
-        size: size || '',
-        open_qty: Math.max(0, addQty),
-        reserved_qty: 0,
-        committed_qty: 0,
-        unit_price: Number(unit_price || 0),
-      }])
-      .select()
-      .single();
+    const newRow = {
+      branch_id: targetBranchId,
+      item_type,
+      product_id: prodNum,
+      fabric_id: fabNum,
+      trim_id: trimNum,
+      item_name,
+      size: size || '',
+      open_qty: Math.max(0, addQty),
+      reserved_qty: 0,
+      committed_qty: 0,
+      unit_price: Number(unit_price || 0),
+    };
+    let { data: created, error } = await supabase.from('inventory_balances').insert([newRow]).select().single();
+    if (error && isIdTypeError(error)) {
+      ({ data: created, error } = await supabase.from('inventory_balances').insert([{ ...newRow, fabric_id: null, trim_id: null }]).select().single());
+    }
     if (error) throw error;
     res.status(201).json(created);
   } catch (err) {
@@ -615,25 +580,25 @@ async function findBalanceForOrderLine(branchId, item) {
     .eq('branch_id', Number(branchId));
   if (!rows || rows.length === 0) return null;
 
-  const prodId = item.product_id ? Number(item.product_id) : null;
-  const fabId = item.fabric_id ? Number(item.fabric_id) : null;
-  const trimId = item.trim_id ? Number(item.trim_id) : null;
+  const prodId = tierIdValue('product', item.product_id);
+  const fabId = tierIdValue('fabric', item.fabric_id);
+  const trimId = tierIdValue('trim', item.trim_id);
   const itemName = String(item.item_description || item.product_name || item.description || '').trim().toLowerCase();
 
-  if (prodId) {
-    const m = rows.find((r) => r.item_type === 'product' && Number(r.product_id) === prodId);
+  if (prodId !== null) {
+    const m = rows.find((r) => r.item_type === 'product' && sameId(r.product_id, prodId));
     if (m) return m;
   }
-  if (fabId) {
-    const m = rows.find((r) => r.item_type === 'fabric' && Number(r.fabric_id) === fabId);
+  if (fabId !== null) {
+    const m = rows.find((r) => r.item_type === 'fabric' && sameId(r.fabric_id, fabId));
     if (m) return m;
   }
-  if (trimId) {
-    const m = rows.find((r) => r.item_type === 'trim' && Number(r.trim_id) === trimId);
+  if (trimId !== null) {
+    const m = rows.find((r) => r.item_type === 'trim' && sameId(r.trim_id, trimId));
     if (m) return m;
   }
   if (itemName) {
-    const m = rows.find((r) => String(r.item_name || '').trim().toLowerCase() === itemName);
+    const m = rows.find((r) => sameName(r.item_name, itemName));
     if (m) return m;
   }
   return null;

@@ -12,8 +12,8 @@ exports.listTransfers = async (req, res) => {
       .from('stock_transfers')
       .select(`
         *,
-        from_branch:branches!stock_transfers_from_branch_id_fkey(id, name, code, is_hq),
-        to_branch:branches!stock_transfers_to_branch_id_fkey(id, name, code, is_hq),
+        from_branch:branches!stock_transfers_from_branch_id_fkey(id, name, code, is_hq, address, contact_number, email),
+        to_branch:branches!stock_transfers_to_branch_id_fkey(id, name, code, is_hq, address, contact_number, email),
         stock_transfer_items(*)
       `)
       .order('created_at', { ascending: false });
@@ -106,11 +106,16 @@ exports.createAndDispatchTransfer = async (req, res) => {
         }
       }
 
+      const parseFkId = (v) => {
+        if (v === null || v === undefined || v === '') return null;
+        return /^\d+$/.test(String(v)) ? Number(v) : String(v);
+      };
+
       preparedItems.push({
         item_type: it.item_type || 'product',
-        product_id: it.product_id ? Number(it.product_id) : null,
-        fabric_id: it.fabric_id ? Number(it.fabric_id) : null,
-        trim_id: it.trim_id ? Number(it.trim_id) : null,
+        product_id: parseFkId(it.product_id),
+        fabric_id: parseFkId(it.fabric_id),
+        trim_id: parseFkId(it.trim_id),
         item_name: it.item_name || 'Transfer Item',
         size: it.size || '',
         quantity: qty,

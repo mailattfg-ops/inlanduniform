@@ -52,10 +52,7 @@ router.put('/:id/bm-approve', authMiddleware, checkPermission(['submit_quotation
 // Branch Manager rejects quotation back to Draft for revisions
 router.put('/:id/bm-reject', authMiddleware, checkPermission(['submit_quotations_ops', 'corporate_approver']), quotationController.bmRejectQuotation);
 
-// After BM approval: salesperson sends to Ops; Ops approves or returns; then the salesperson sends to the customer
-router.put('/:id/submit-to-ops', authMiddleware, checkPermission(['manage_quotations', 'branch_sales', 'submit_quotations_bm']), quoteWorkflow.submitToOps);
-router.put('/:id/ops-approve', authMiddleware, quoteWorkflow.opsApprove);
-router.put('/:id/ops-return', authMiddleware, quoteWorkflow.opsReturn);
+// After BM approval: salesperson sends directly to the customer
 router.put('/:id/mark-sent', authMiddleware, checkPermission(['manage_quotations', 'branch_sales', 'dispatch_proposals']), quoteWorkflow.markSent);
 
 // Log follow-up activity on quotation

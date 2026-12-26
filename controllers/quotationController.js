@@ -33,12 +33,12 @@ function getCompanyLogoDataUri() {
 }
 const { getOwnScope, ids: ownIds, canSeeQuote, canHqApprove } = require("../utils/ownScope");
 
-// Quotes a customer may view through a tokenised proposal link. Before Ops approval the copy is
+// Quotes a customer may view through a tokenised proposal link. Before BM approval the copy is
 // watermarked NOT APPROVED (PRE_APPROVAL_STATUSES); superseded (Revised) quotes are not shared.
 const { PRE_APPROVAL_STATUSES, FINAL_SEND_STATUSES } = require("./quoteWorkflowController");
 const SHAREABLE_STATUSES = [
-  "Draft", "Pending Branch Approval", "BM Approved", "Pending Ops Approval",
-  "Ops Approved", "Pending Customer Approval", "Approved", "Revision Requested", "Rejected",
+  "Draft", "Pending Branch Approval", "BM Approved",
+  "Pending Customer Approval", "Approved", "Revision Requested", "Rejected",
 ];
 
 // Local helper to generate the next design number
@@ -2656,8 +2656,6 @@ exports.bmApproveAndSubmitToOps = async (req, res) => {
       bm_rejection_reason: null,
       needs_revision: false,
       returned_by: null,
-      // The salesperson sends it to Ops next (Send to Ops); BM approval no longer queues it automatically
-      submitted_to_ops: false,
     };
 
     const { data: updatedQuote, error: updateError } = await supabase
@@ -3110,7 +3108,7 @@ exports.getSharePDF = async (req, res) => {
               const segs = baseText.split(" - ").map((s) => s.trim()).filter(Boolean);
               if (segs.length >= 2) baseText = segs.slice(1).join(" ");
             }
-            return `${baseText} (${cleanW})`;
+            return `${baseText} /${cleanW}`;
           }
           if (baseText.includes(" - ")) {
             const segs = baseText.split(" - ").map((s) => s.trim()).filter(Boolean);
@@ -3122,8 +3120,9 @@ exports.getSharePDF = async (req, res) => {
           fabric.width !== null && fabric.width !== undefined ? String(fabric.width).trim() : "";
         if (rawWidth) {
           const cleanWidth = rawWidth.endsWith('"') ? rawWidth : `${rawWidth}"`;
-          if (!baseText.includes(`(${cleanWidth})`) && !baseText.includes(`(${rawWidth})`)) {
-            return `${baseText} (${cleanWidth})`;
+          if (!baseText.includes(`/${cleanWidth}`) && !baseText.includes(`/${rawWidth}`)) {
+            baseText = baseText.replace(new RegExp(`\\s*\\((?:${rawWidth}|${cleanWidth.replace('"', '\\"')})\\)$`), '').trim();
+            return `${baseText} /${cleanWidth}`;
           }
         }
         return baseText || "Custom Fabric";
@@ -5018,12 +5017,12 @@ exports.sendProposalEmail = async (req, res) => {
     if (error) throw error;
     if (!quote) return res.status(404).json({ error: "Quotation not found." });
     if (!(await canSeeQuote(req, quote))) return res.status(403).json({ error: "Access Denied: this quotation is not yours." });
-    // Draft copy (watermarked, status unchanged) only before Ops approval; the final proposal only after it
+    // Draft copy (watermarked, status unchanged) only before BM approval; the final proposal only after it
     if (isDraft && !PRE_APPROVAL_STATUSES.includes(quote.status)) {
       return res.status(400).json({ error: "This quotation is already approved; use Send to Customer instead." });
     }
     if (!isDraft && !FINAL_SEND_STATUSES.includes(quote.status)) {
-      return res.status(400).json({ error: `Only Ops-approved quotations can be sent to the customer (status: ${quote.status || "Draft"}). Use Send Draft for an unapproved copy.` });
+      return res.status(400).json({ error: `Only BM-approved quotations can be sent to the customer (status: ${quote.status || "Draft"}). Use Send Draft for an unapproved copy.` });
     }
 
     const recipient = String(to || quote.organizations?.contact_email || "").trim();
@@ -5064,8 +5063,8 @@ exports.sendProposalEmail = async (req, res) => {
       sent_by: req.user?.id || null,
       sent_by_name: sentBy,
     });
-    // Final send: Ops Approved -> Pending Customer Approval (re-sends keep the current status)
-    const nextStatus = !isDraft && (quote.status === "BM Approved" || quote.status === "Ops Approved") ? "Pending Customer Approval" : quote.status;
+    // Final send: BM Approved -> Pending Customer Approval (re-sends keep the current status)
+    const nextStatus = !isDraft && quote.status === "BM Approved" ? "Pending Customer Approval" : quote.status;
     const draftShares = Array.isArray(ms.draft_shares) ? ms.draft_shares : [];
     await supabase
       .from("quotations")

@@ -48,10 +48,8 @@ async function syncCalendarDeliveriesForUser(req, userId) {
       .lte('expected_delivery_date', maxDate)
       .in('status', [
         'Approved',
-        'Ops Approved',
         'Pending Customer Approval',
         'BM Approved',
-        'Pending Ops Approval',
       ]);
 
     if (!isAdmin && req.user?.branch_id) {

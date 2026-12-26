@@ -135,7 +135,7 @@ exports.fabrics = {
         finalCode = await generateNextFabricCodeLocal();
       }
 
-      // Standard fabric format: Brand Quality Shade (width)
+      // Standard fabric format: Brand Quality Shade /width
       let finalName = name;
       const bqs = [brand_name, quality, shade]
         .map((s) => (s || "").toString().trim())
@@ -145,7 +145,7 @@ exports.fabrics = {
       if (width && width.toString().trim()) {
         const w = width.toString().trim();
         const widthStr = w.endsWith('"') ? w : `${w}"`;
-        standardName = standardName ? `${standardName} (${widthStr})` : `(${widthStr})`;
+        standardName = standardName ? `${standardName} /${widthStr}` : `/${widthStr}`;
       }
       if (standardName) {
         finalName = standardName;
@@ -207,7 +207,7 @@ exports.fabrics = {
       hsn_code,
     } = req.body;
     try {
-      // Standard fabric format: Garmenttype - BrandQualityShade(width)
+      // Standard fabric format: Brand Quality Shade /width
       let finalName = name;
       const bqs = [brand_name, quality, shade]
         .map((s) => (s || "").toString().trim())
@@ -217,7 +217,7 @@ exports.fabrics = {
       if (width && width.toString().trim()) {
         const w = width.toString().trim();
         const widthStr = w.endsWith('"') ? w : `${w}"`;
-        standardName = standardName ? `${standardName} (${widthStr})` : `(${widthStr})`;
+        standardName = standardName ? `${standardName} /${widthStr}` : `/${widthStr}`;
       }
       if (standardName) {
         finalName = standardName;
@@ -1406,8 +1406,8 @@ exports.stocks = {
           ? Number(requestedBranch)
           : null;
 
-      // Parallelize queries across product, stock, fabric, trims, branches, and branch stock
-      const [productsRes, stockRes, fabricsRes, trimsRes, branchesRes, branchInvRes, branchBatchesRes] =
+      // Parallelize queries across product, stock, fabric, trims, branches, branch stock, and 3-tier inventory_balances
+      const [productsRes, stockRes, fabricsRes, trimsRes, branchesRes, branchInvRes, branchBatchesRes, invBalRes] =
         await Promise.all([
           supabase
             .from("products")
@@ -1419,9 +1419,10 @@ exports.stocks = {
             .from("trims")
             .select("*, category:trim_categories(id, name, code_prefix, default_uom)")
             .order("code", { ascending: true }),
-          supabase.from("branches").select("id, code, name, tier, is_active").eq("is_active", true).order("id", { ascending: true }),
+          supabase.from("branches").select("id, code, name, tier, is_active, is_hq, is_factory").eq("is_active", true).order("id", { ascending: true }),
           supabase.from("branch_inventory").select("*"),
           supabase.from("branch_stock_batches").select("id, branch_id, item_type, item_id, batch_no, lump_no, pack_mode, uom, remaining_qty, initial_qty, status").neq("status", "Depleted"),
+          supabase.from("inventory_balances").select("id, branch_id, item_type, product_id, fabric_id, trim_id, item_name, size, open_qty, reserved_qty, committed_qty, uom, updated_at"),
         ]);
 
       if (productsRes.error) throw productsRes.error;
@@ -1432,41 +1433,122 @@ exports.stocks = {
       const stockRecords = stockRes.data || [];
       const fabrics = fabricsRes.data || [];
       const trims = trimsRes.data || [];
-      const branches = branchesRes?.data || [];
+      const branches = (branchesRes?.data || []).filter((b) => !b.is_factory);
       const branchInvRows = branchInvRes?.error ? [] : (branchInvRes?.data || []);
       const branchBatchRows = branchBatchesRes?.error ? [] : (branchBatchesRes?.data || []);
+      const invBalRows = invBalRes?.error ? [] : (invBalRes?.data || []);
 
       const branchMap = new Map(branches.map((b) => [Number(b.id), b]));
 
+      const matchesBalItem = (bal, itemType, itemId, itemName) => {
+        const bType = String(bal.item_type || "").toLowerCase();
+        if (itemType === "product" || itemType === "accessory") {
+          if (bType !== "product" && bType !== "accessory") return false;
+          if (bal.product_id != null && String(bal.product_id) === String(itemId)) return true;
+          if (bal.product_id == null && itemName && String(bal.item_name || "").trim().toLowerCase() === String(itemName).trim().toLowerCase()) return true;
+          return false;
+        }
+        if (itemType === "fabric") {
+          if (bType !== "fabric") return false;
+          if (bal.fabric_id != null && String(bal.fabric_id) === String(itemId)) return true;
+          if (bal.fabric_id == null && itemName && String(bal.item_name || "").trim().toLowerCase() === String(itemName).trim().toLowerCase()) return true;
+          return false;
+        }
+        if (itemType === "trim") {
+          if (bType !== "trim") return false;
+          if (bal.trim_id != null && String(bal.trim_id) === String(itemId)) return true;
+          if (bal.trim_id == null && itemName && String(bal.item_name || "").trim().toLowerCase() === String(itemName).trim().toLowerCase()) return true;
+          return false;
+        }
+        return false;
+      };
+
       const buildBreakdown = (itemType, itemId, itemName) => {
-        const matched = branchInvRows.filter(
+        const matchedInv = branchInvRows.filter(
           (bi) =>
-            bi.item_type === itemType &&
+            (itemType === "product" || itemType === "accessory"
+              ? bi.item_type === "product" || bi.item_type === "accessory"
+              : bi.item_type === itemType) &&
             (String(bi.item_id || "") === String(itemId) ||
               (!bi.item_id && itemName && String(bi.item_name || "").toLowerCase() === String(itemName).toLowerCase()))
         );
+        const matchedBal = invBalRows.filter((bal) => matchesBalItem(bal, itemType, itemId, itemName));
+
+        // Key by branch_id -> sizeKey to merge branch_inventory and inventory_balances without double-counting
         const byBranch = new Map();
-        for (const row of matched) {
-          const bId = Number(row.branch_id);
-          const cur = byBranch.get(bId) || {
-            branch_id: bId,
-            branch_name: branchMap.get(bId)?.name || `Branch #${bId}`,
-            branch_code: branchMap.get(bId)?.code || "",
-            quantity: 0,
-            sizes: [],
-          };
-          const rowQty = parseFloat(row.quantity || 0);
-          cur.quantity += rowQty;
-          if (row.size) {
-            cur.sizes.push({
-              size: row.size,
-              quantity: rowQty,
-              reserved_quantity: parseFloat(row.reserved_quantity || 0),
+        const ensureBranchEntry = (bId) => {
+          if (!byBranch.has(bId)) {
+            byBranch.set(bId, {
+              branch_id: bId,
+              branch_name: branchMap.get(bId)?.name || `Branch #${bId}`,
+              branch_code: branchMap.get(bId)?.code || "",
+              _sizeMap: new Map(),
             });
           }
-          byBranch.set(bId, cur);
+          return byBranch.get(bId);
+        };
+
+        for (const row of matchedInv) {
+          const bId = Number(row.branch_id);
+          if (!branchMap.has(bId)) continue;
+          const entry = ensureBranchEntry(bId);
+          const szKey = String(row.size || "").trim();
+          const curSz = entry._sizeMap.get(szKey) || {
+            id: row.id,
+            size: szKey,
+            quantity: 0,
+            open_qty: 0,
+            reserved_quantity: 0,
+            committed_quantity: 0,
+            low_stock_threshold: parseFloat(row.low_stock_threshold || 5),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+          };
+          curSz.quantity += parseFloat(row.quantity || 0);
+          curSz.open_qty = curSz.quantity;
+          curSz.reserved_quantity += parseFloat(row.reserved_quantity || 0);
+          entry._sizeMap.set(szKey, curSz);
         }
-        return Array.from(byBranch.values());
+
+        for (const bal of matchedBal) {
+          const bId = Number(bal.branch_id);
+          if (!branchMap.has(bId)) continue;
+          const entry = ensureBranchEntry(bId);
+          const szKey = String(bal.size || "").trim();
+          const openQty = parseFloat(bal.open_qty || 0);
+          const resQty = parseFloat(bal.reserved_qty || 0);
+          const comQty = parseFloat(bal.committed_qty || 0);
+          const existing = entry._sizeMap.get(szKey);
+          entry._sizeMap.set(szKey, {
+            id: existing?.id || bal.id,
+            size: szKey,
+            quantity: openQty,
+            open_qty: openQty,
+            reserved_quantity: resQty,
+            committed_quantity: comQty,
+            low_stock_threshold: existing?.low_stock_threshold || 5,
+            created_at: existing?.created_at || bal.updated_at,
+            updated_at: bal.updated_at || existing?.updated_at,
+          });
+        }
+
+        return Array.from(byBranch.values()).map((entry) => {
+          const sizeEntries = Array.from(entry._sizeMap.values());
+          const quantity = sizeEntries.reduce((s, x) => s + Number(x.quantity || 0), 0);
+          const open_qty = sizeEntries.reduce((s, x) => s + Number(x.open_qty || 0), 0);
+          const reserved_qty = sizeEntries.reduce((s, x) => s + Number(x.reserved_quantity || 0), 0);
+          const committed_qty = sizeEntries.reduce((s, x) => s + Number(x.committed_quantity || 0), 0);
+          return {
+            branch_id: entry.branch_id,
+            branch_name: entry.branch_name,
+            branch_code: entry.branch_code,
+            quantity,
+            open_qty,
+            reserved_qty,
+            committed_qty,
+            sizes: sizeEntries.filter((x) => x.size !== "" || sizeEntries.length > 0),
+          };
+        });
       };
 
       const { parseProductMetadata } = require("./productController");
@@ -1479,27 +1561,21 @@ exports.stocks = {
           String(p.product_type || "").toLowerCase() === "accessory" ||
           String(p.category || "").toLowerCase() === "accessories";
         const itemTypeKey = isAcc ? "accessory" : "product";
-        const productBranchRows = branchInvRows.filter(
-          (bi) =>
-            (bi.item_type === "product" || bi.item_type === "accessory") &&
-            String(bi.item_id || "") === String(p.id)
-        );
         const branchBreakdown = buildBreakdown(itemTypeKey, p.id, p.name);
 
         let finalStocks = matchedGlobalStocks || [];
         if (effectiveBranchId) {
-          const branchSpecific = productBranchRows.filter(
-            (bi) => Number(bi.branch_id) === effectiveBranchId
-          );
-          finalStocks = branchSpecific.map((bi) => ({
-            id: bi.id,
+          const branchEntry = branchBreakdown.find((b) => Number(b.branch_id) === effectiveBranchId);
+          finalStocks = (branchEntry?.sizes || []).map((sz) => ({
+            id: sz.id,
             product_id: p.id,
-            size: bi.size || p.base_size || "Standard",
-            quantity: parseFloat(bi.quantity || 0),
-            reserved_quantity: parseFloat(bi.reserved_quantity || 0),
-            low_stock_threshold: parseFloat(bi.low_stock_threshold || 5),
-            created_at: bi.created_at,
-            updated_at: bi.updated_at,
+            size: sz.size || p.base_size || "Standard",
+            quantity: parseFloat(sz.quantity || 0),
+            reserved_quantity: parseFloat(sz.reserved_quantity || 0),
+            committed_quantity: parseFloat(sz.committed_quantity || 0),
+            low_stock_threshold: parseFloat(sz.low_stock_threshold || 5),
+            created_at: sz.created_at,
+            updated_at: sz.updated_at,
           }));
         }
 
@@ -2249,31 +2325,93 @@ exports.purchaseOrders = {
 // PRD M7.6 & M12.5: Barcode & Item Code Real-Time Lookup for Counter Sales & Invoicing
 exports.lookupItem = async (req, res) => {
   try {
-    const { code, branch_id, type, id } = req.query;
+    const { code, branch_id, type, id, batch_id } = req.query;
+
+    // 0. Direct Inventory Batch QR lookup (?batch_id=...)
+    if (batch_id) {
+      const { data: b } = await supabase
+        .from("branch_stock_batches")
+        .select("*, branches(id, code, name), grns(grn_number, vendor_name, vendor_invoice_no)")
+        .eq("id", batch_id)
+        .maybeSingle();
+      if (b) {
+        return res.json({
+          found: true,
+          scan_kind: "stock_barcode",
+          source: "branch_stock_batches",
+          batch: b,
+          item_description: b.item_name,
+          design_number: b.item_code || b.batch_no,
+          barcode: b.unit_batch_code || b.lump_no,
+          available_stock: parseFloat(b.remaining_qty || 0),
+          unit: b.uom || "units",
+          unit_price: parseFloat(b.unit_price || 0),
+          tax_rate: 5,
+        });
+      }
+      return res.json({ found: false });
+    }
 
     // 0A. Direct Display QR Code lookup (?type=fabric|readymade|accessory|trim&id=...)
     if (type && id) {
       const cleanType = String(type).toLowerCase();
+      const mergeBranchStock = (bInvRows = [], invBalRows = []) => {
+        const byBranch = new Map();
+        for (const r of bInvRows || []) {
+          const key = `${r.branch_id}::${r.size || ""}`;
+          byBranch.set(key, {
+            branch_id: r.branch_id,
+            size: r.size || "",
+            quantity: Number(r.quantity || 0),
+            open_qty: Number(r.quantity || 0),
+            reserved_qty: Number(r.reserved_quantity || 0),
+            committed_qty: 0,
+            branches: r.branches || null,
+          });
+        }
+        for (const b of invBalRows || []) {
+          if (b.branches?.is_factory) continue;
+          const key = `${b.branch_id}::${b.size || ""}`;
+          byBranch.set(key, {
+            branch_id: b.branch_id,
+            size: b.size || "",
+            quantity: Number(b.open_qty || 0),
+            open_qty: Number(b.open_qty || 0),
+            reserved_qty: Number(b.reserved_qty || 0),
+            committed_qty: Number(b.committed_qty || 0),
+            branches: b.branches || null,
+          });
+        }
+        return Array.from(byBranch.values());
+      };
+
       if (cleanType === "fabric") {
         const { data: fab } = await supabase.from("fabrics").select("*").eq("id", id).maybeSingle();
         if (fab) {
-          const { data: bInv } = await supabase.from("branch_inventory").select("branch_id, quantity, branches:branches(name, code)").eq("item_type", "fabric").eq("item_id", String(fab.id));
-          return res.json({ found: true, scan_kind: "display_qr", item_type: "fabric", item: fab, branch_stock: bInv || [] });
+          const [{ data: bInv }, { data: invBal }] = await Promise.all([
+            supabase.from("branch_inventory").select("branch_id, quantity, branches:branches(name, code)").eq("item_type", "fabric").eq("item_id", String(fab.id)),
+            supabase.from("inventory_balances").select("branch_id, size, open_qty, reserved_qty, committed_qty, branches:branches(name, code, is_factory)").eq("item_type", "fabric").eq("fabric_id", fab.id),
+          ]);
+          return res.json({ found: true, scan_kind: "display_qr", item_type: "fabric", item: fab, branch_stock: mergeBranchStock(bInv, invBal) });
         }
       } else if (cleanType === "trim") {
         const { data: trm } = await supabase.from("trims").select("*, category:trim_categories(name)").eq("id", id).maybeSingle();
         if (trm) {
-          const { data: bInv } = await supabase.from("branch_inventory").select("branch_id, quantity, branches:branches(name, code)").eq("item_type", "trim").eq("item_id", String(trm.id));
-          return res.json({ found: true, scan_kind: "display_qr", item_type: "trim", item: trm, branch_stock: bInv || [] });
+          const [{ data: bInv }, { data: invBal }] = await Promise.all([
+            supabase.from("branch_inventory").select("branch_id, quantity, branches:branches(name, code)").eq("item_type", "trim").eq("item_id", String(trm.id)),
+            supabase.from("inventory_balances").select("branch_id, size, open_qty, reserved_qty, committed_qty, branches:branches(name, code, is_factory)").eq("item_type", "trim").eq("trim_id", trm.id),
+          ]);
+          return res.json({ found: true, scan_kind: "display_qr", item_type: "trim", item: trm, branch_stock: mergeBranchStock(bInv, invBal) });
         }
       } else if (cleanType === "readymade" || cleanType === "accessory" || cleanType === "product") {
-        const { data: prod } = await supabase.from("products").select("*").eq("id", id).maybeSingle();
+        const { data: prod } = await supabase.from("products").select("*, product_types(id, name)").eq("id", id).maybeSingle();
         if (prod) {
-          const [{ data: pStocks }, { data: bInv }] = await Promise.all([
+          const [{ data: pStocks }, { data: bInv }, { data: invBal }] = await Promise.all([
             supabase.from("product_stocks").select("*").eq("product_id", prod.id),
             supabase.from("branch_inventory").select("branch_id, size, quantity, branches:branches(name, code)").in("item_type", ["product", "accessory"]).eq("item_id", String(prod.id)),
+            supabase.from("inventory_balances").select("branch_id, size, open_qty, reserved_qty, committed_qty, branches:branches(name, code, is_factory)").in("item_type", ["product", "accessory"]).eq("product_id", prod.id),
           ]);
-          return res.json({ found: true, scan_kind: "display_qr", item_type: cleanType, item: prod, stocks: pStocks || [], branch_stock: bInv || [] });
+          return res.json({ found: true, scan_kind: "display_qr", item_type: cleanType, item: prod, stocks: pStocks || [], branch_stock: mergeBranchStock(bInv, invBal) });
         }
       }
       return res.json({ found: false });
@@ -2287,11 +2425,11 @@ exports.lookupItem = async (req, res) => {
 
     const cleanCode = code.trim();
 
-    // 0B. Search in branch_stock_batches (Warehouse 1D Stock Barcode: unit_batch_code or lump_no)
+    // 0B. Search in branch_stock_batches (Warehouse 1D Stock Barcode or QR unit_batch_code / lump_no / batch_no)
     let batchQuery = supabase
       .from("branch_stock_batches")
       .select("*, branches(id, code, name), grns(grn_number, vendor_name, vendor_invoice_no)")
-      .or(`unit_batch_code.ilike.${cleanCode},lump_no.ilike.${cleanCode}`);
+      .or(`unit_batch_code.ilike.${cleanCode},lump_no.ilike.${cleanCode},batch_no.ilike.${cleanCode}`);
     if (branch_id) batchQuery = batchQuery.eq("branch_id", Number(branch_id));
     const { data: batchHits } = await batchQuery.limit(1);
     if (batchHits && batchHits.length > 0) {

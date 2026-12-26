@@ -1,6 +1,7 @@
 const supabase = require('../config/supabase');
 const { ensureStockRecord } = require('../services/inventoryService');
 const { isColumnError } = require('../utils/columnsExcept');
+const { tierIdColumn, tierIdValue, isIdTypeError } = require('../utils/tierIds');
 const { parseAndFormatRackSlot } = require('../utils/rackSlot');
 const { assertWarehouseBranch, getHqWarehouseBranchId } = require('../utils/branchAccess');
 
@@ -868,44 +869,71 @@ exports.approve = async (req, res) => {
       // Sync to 3-Tier Open Stock (inventory_balances)
       try {
         const tierType = item.item_type === 'accessory' ? 'product' : item.item_type;
-        let balQ = supabase
+        // Fabric/trim ids are UUIDs. Number(uuid) used to be NaN, so both the lookup and the
+        // insert failed silently (GRN-20261223-0001's 550 m never reached Open stock).
+        // Store/match the real id (TEXT after migration 20261226); if the column is still
+        // BIGINT, fall back to matching by item name.
+        const idCol = tierIdColumn(tierType);
+        let idVal = tierIdValue(tierType, item.item_id);
+        const baseQ = () => supabase
           .from('inventory_balances')
           .select('*')
           .eq('branch_id', existing.branch_id)
           .eq('item_type', tierType)
           .eq('size', effSize || '');
-        if (tierType === 'fabric') balQ = balQ.eq('fabric_id', Number(item.item_id));
-        else if (tierType === 'trim') balQ = balQ.eq('trim_id', Number(item.item_id));
-        else balQ = balQ.eq('product_id', Number(item.item_id));
 
-        const { data: existingTierBal } = await balQ.maybeSingle();
+        let existingTierBal = null;
+        if (idVal !== null) {
+          const byId = await baseQ().eq(idCol, idVal).limit(1).maybeSingle();
+          if (byId.error && isIdTypeError(byId.error)) idVal = (tierType === 'product' ? idVal : null); // column still BIGINT
+          else if (byId.error) throw new Error(`lookup by id: ${byId.error.message}`);
+          else existingTierBal = byId.data;
+        }
+        if (!existingTierBal && item.item_name) {
+          const byName = await baseQ().ilike('item_name', String(item.item_name).trim()).limit(1).maybeSingle();
+          if (byName.error) throw new Error(`lookup by name: ${byName.error.message}`);
+          existingTierBal = byName.data;
+        }
+
         const itemRate = parseFloat(item.unit_rate || item.rate || 0) || 0;
         if (existingTierBal) {
-          await supabase
-            .from('inventory_balances')
-            .update({
-              open_qty: round3(parseFloat(existingTierBal.open_qty || 0) + addQty),
-              unit_price: itemRate > 0 ? itemRate : existingTierBal.unit_price,
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', existingTierBal.id);
+          const upd = {
+            open_qty: round3(parseFloat(existingTierBal.open_qty || 0) + addQty),
+            unit_price: itemRate > 0 ? itemRate : existingTierBal.unit_price,
+            updated_at: new Date().toISOString(),
+          };
+          // Row found by name without its id: record the id now so later lookups use it
+          if (idVal !== null && existingTierBal[idCol] == null) upd[idCol] = idVal;
+          let { error: updErr } = await supabase.from('inventory_balances').update(upd).eq('id', existingTierBal.id);
+          if (updErr && isIdTypeError(updErr) && upd[idCol] !== undefined) {
+            delete upd[idCol];
+            ({ error: updErr } = await supabase.from('inventory_balances').update(upd).eq('id', existingTierBal.id));
+          }
+          if (updErr) throw new Error(`update: ${updErr.message}`);
         } else {
-          await supabase.from('inventory_balances').insert([{
+          const newRow = {
             branch_id: existing.branch_id,
             item_type: tierType,
-            product_id: tierType === 'product' ? Number(item.item_id) : null,
-            fabric_id: tierType === 'fabric' ? Number(item.item_id) : null,
-            trim_id: tierType === 'trim' ? Number(item.item_id) : null,
+            product_id: idCol === 'product_id' ? idVal : null,
+            fabric_id: idCol === 'fabric_id' ? idVal : null,
+            trim_id: idCol === 'trim_id' ? idVal : null,
             item_name: item.item_name,
             size: effSize || '',
             open_qty: addQty,
             reserved_qty: 0,
             committed_qty: 0,
             unit_price: itemRate,
-          }]);
+          };
+          let { error: insErr } = await supabase.from('inventory_balances').insert([newRow]);
+          if (insErr && isIdTypeError(insErr)) {
+            ({ error: insErr } = await supabase.from('inventory_balances').insert([{ ...newRow, fabric_id: null, trim_id: null }]));
+          }
+          if (insErr) throw new Error(`insert: ${insErr.message}`);
         }
       } catch (tierErr) {
-        console.warn('[GRN] inventory_balances Open Stock sync warning:', tierErr.message);
+        // Not fatal (branch + catalog stock are already credited), but must be visible:
+        // Open stock for this item is now short by addQty and needs correcting.
+        console.error(`[GRN] ${existing.grn_number}: Open stock (inventory_balances) NOT updated for "${item.item_name}" +${addQty} at branch ${existing.branch_id}:`, tierErr.message);
       }
 
       // Global catalog stock

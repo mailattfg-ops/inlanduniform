@@ -83,6 +83,7 @@ app.use("/api/accounts", require("./routes/accounts.js"));
 app.use("/api/roles", require("./routes/roles.js"));
 app.use("/api/measures", require("./routes/measures.js"));
 app.use("/api/zones", require("./routes/zones.js"));
+app.use("/api/doc-verify", require("./routes/docVerify.js"));
 
 // Protected routes example
 app.get("/api/user/profile", authMiddleware, (req, res) => {

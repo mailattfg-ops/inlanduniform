@@ -708,33 +708,11 @@ exports.corporateAction = async (req, res) => {
             updatedOrder = updateWithCorp.data;
         }
 
-        // Inventory Allocation / Release & Auto-PO Generation Handling
+        // Inventory Allocation / Release Handling (PO generation & lump allotment are manual)
         const inventoryService = require('../services/inventoryService');
-        let autoPO = null;
+        const autoPO = null;
         try {
             if (action === 'Accept') {
-                // Check raw materials feasibility and generate PO for deficits
-                try {
-                    const feasibility = await inventoryService.checkOrderMaterialFeasibility(id);
-                    console.log(`[orderController:corporateAction] Feasibility evaluated for Order ${id}:`, {
-                        is_sufficient: feasibility?.is_sufficient,
-                        shortages_count: feasibility?.shortage_items_count
-                    });
-
-                    if (!feasibility.is_sufficient && feasibility.shortages.length > 0) {
-                        if (req.body.auto_generate_po !== false) {
-                            autoPO = await inventoryService.createAutoPOForOrderShortages(
-                                id,
-                                feasibility.shortages,
-                                req.user?.id
-                            );
-                            console.log(`[orderController:corporateAction] Generated Auto-PO: ${autoPO?.po_number}`);
-                        }
-                    }
-                } catch (feasibilityErr) {
-                    console.error('[orderController:corporateAction] Material feasibility / Auto-PO check error:', feasibilityErr);
-                }
-
                 // Confirm stock reservation for the accepted order
                 await inventoryService.allocateStockForOrder(id);
 

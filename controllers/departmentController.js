@@ -118,14 +118,14 @@ function sanitizeExpectedCounts(rawCount, rawGenderCounts) {
     for (const [k, v] of Object.entries(rawGenderCounts)) {
       const key = String(k || "").trim();
       const num = Math.max(0, parseInt(v, 10) || 0);
-      if (key && num > 0) {
+      if (key) {
         genderMap[key] = num;
         genderSum += num;
       }
     }
   }
   const explicitCount = Math.max(0, parseInt(rawCount, 10) || 0);
-  const expected_count = genderSum > 0 ? genderSum : explicitCount;
+  const expected_count = Object.keys(genderMap).length > 0 ? genderSum : explicitCount;
   return { expected_count, expected_gender_counts: genderMap };
 }
 
@@ -235,10 +235,10 @@ exports.updateDepartment = async (req, res) => {
   const counts = sanitizeExpectedCounts(expected_count, expected_gender_counts);
   try {
     const updatePayload = {
-      organization_id: orgId,
-      name,
-      section: division,
-      grade: grade || null,
+      ...(orgId !== undefined ? { organization_id: orgId } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(division !== undefined ? { section: division } : {}),
+      ...(grade !== undefined ? { grade: grade || null } : {}),
       ...(hasCountFields
         ? {
             expected_count: counts.expected_count,
@@ -254,14 +254,15 @@ exports.updateDepartment = async (req, res) => {
       .single();
 
     if (error && (error.code === "42703" || String(error.message || "").includes("expected_"))) {
+      const fallbackPayload = {
+        ...(orgId !== undefined ? { organization_id: orgId } : {}),
+        ...(name !== undefined ? { name } : {}),
+        ...(division !== undefined ? { section: division } : {}),
+        ...(grade !== undefined ? { grade: grade || null } : {}),
+      };
       const fallback = await supabase
         .from("departments")
-        .update({
-          organization_id: orgId,
-          name,
-          section: division,
-          grade: grade || null,
-        })
+        .update(fallbackPayload)
         .eq("id", id)
         .select()
         .single();

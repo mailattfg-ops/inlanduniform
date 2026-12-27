@@ -1726,9 +1726,6 @@ exports.stocks = {
           });
         }
 
-        // Check fabric threshold and trigger auto-PO if needed
-        await checkAndTriggerFabricAutoPO(fabric_id);
-
         return res.json(updatedFabric);
       }
 

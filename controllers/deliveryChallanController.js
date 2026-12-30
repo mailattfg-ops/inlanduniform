@@ -85,6 +85,7 @@ exports.createDeliveryChallan = async (req, res) => {
             .from('delivery_challans')
             .insert([{
                 dc_no,
+                dc_number: dc_no,
                 order_id,
                 branch_id: targetBranchId,
                 dispatch_date: dispatch_date || new Date().toISOString().split('T')[0],

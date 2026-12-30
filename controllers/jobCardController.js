@@ -2516,6 +2516,7 @@ exports.createSubJobCard = async (req, res) => {
     const insertPayload = {
       job_card_id,
       sub_card_no,
+      sub_job_card_no: sub_card_no,
       batch_size: requestedBatchSize,
       size_distribution: sizeDist,
       stage: "Cutting",

@@ -1,6 +1,6 @@
 const supabase = require('../config/supabase');
 const { generateNextDocumentNumber } = require('../utils/documentNumberGenerator');
-const { isHqOrAdminUser, computeBranchPrice, assertWarehouseBranch } = require('../utils/branchAccess');
+const { isHqOrAdminUser, computeBranchPrice, assertWarehouseBranch, getBranchMarkupPercent } = require('../utils/branchAccess');
 const { postJournalEntry } = require('../services/accountingService');
 
 exports.listTransfers = async (req, res) => {
@@ -70,6 +70,7 @@ exports.createAndDispatchTransfer = async (req, res) => {
       date: todayStr,
     });
 
+    const defaultMarkupPct = await getBranchMarkupPercent();
     let subtotal = 0;
     let totalTax = 0;
     const preparedItems = [];
@@ -78,9 +79,14 @@ exports.createAndDispatchTransfer = async (req, res) => {
       const qty = Number(it.quantity || 0);
       if (qty <= 0) continue;
       const baseRate = Number(it.hq_base_rate ?? it.base_rate ?? it.unit_rate ?? 0);
+      const itemMarkupPct = it.markup_percent !== undefined && it.markup_percent !== null && it.markup_percent !== ''
+        ? Number(it.markup_percent)
+        : (req.body?.markup_percent !== undefined && req.body?.markup_percent !== null && req.body?.markup_percent !== ''
+            ? Number(req.body.markup_percent)
+            : defaultMarkupPct);
       const unitRate = it.unit_rate !== undefined && Number(it.unit_rate) > 0
         ? Number(it.unit_rate)
-        : computeBranchPrice(baseRate);
+        : computeBranchPrice(baseRate, itemMarkupPct);
       const taxRate = Number(it.tax_rate ?? 5);
       const lineSub = qty * unitRate;
       const lineTax = lineSub * (taxRate / 100);

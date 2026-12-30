@@ -81,6 +81,33 @@ exports.markSent = async (req, res) => {
       customer_sends: [...(ms.customer_sends || []), entry],
     });
     await audit(req, quote, 'SENT_TO_CUSTOMER', { channel, status: nextStatus });
+    try {
+      let leadQ = supabase.from('leads').select('id, remarks').order('id', { ascending: false }).limit(5);
+      if (quote.lead_id) leadQ = leadQ.eq('id', quote.lead_id);
+      else if (quote.organization_id) leadQ = leadQ.eq('organization_id', quote.organization_id);
+      const { data: matchedLeads } = (quote.lead_id || quote.organization_id) ? await leadQ : { data: [] };
+      const dateStr = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+      const timeStr = new Date().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      const channelLabel = channel === 'manual' ? 'Handed Over to Customer' : 'Sent via WhatsApp';
+      for (const ml of matchedLeads || []) {
+        const curRemarks = Array.isArray(ml.remarks) ? [...ml.remarks] : [];
+        curRemarks.push({
+          date: dateStr,
+          time: timeStr,
+          text: `Proposal ${channelLabel}: Quotation #${quote.quotation_no || quote.id}${note ? ` (${note})` : ''}.`,
+          stage: 'Quotations',
+          response_type: 'positive',
+          author: {
+            name: by.name || 'Sales Representative',
+            designation: req.user?.designation || req.user?.role || 'Staff',
+            department: req.user?.department || 'Sales & Marketing',
+          },
+        });
+        await supabase.from('leads').update({ remarks: curRemarks, updated_at: now }).eq('id', ml.id);
+      }
+    } catch (remErr) {
+      console.warn('[markSent] Lead remark warning:', remErr.message);
+    }
     res.json({ success: true, message: channel === 'manual' ? 'Marked as handed to the customer.' : 'Marked as sent on WhatsApp.', quotation: updated });
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -1030,6 +1030,7 @@ module.exports = {
             alt_phone,
             contact_number,
             phone,
+            email,
             address,
             area,
             google_maps_link,
@@ -1100,6 +1101,7 @@ module.exports = {
                 alt_phone: cleanAltPhone,
                 contact_number: cleanPhone,
                 phone: cleanPhone,
+                email: email && String(email).trim() ? String(email).trim().toLowerCase() : null,
                 address: address ? String(address).trim() : null,
                 area: area ? String(area).trim() : null,
                 google_maps_link: google_maps_link ? String(google_maps_link).trim() : null,
@@ -1145,7 +1147,7 @@ module.exports = {
                     pruned = true;
                 }
 
-                ['phone', 'contact_number', 'area', 'google_maps_link', 'origin', 'is_cold', 'contact_title', 'contact_designation', 'contact_person', 'alt_contact_title', 'alt_contact_person', 'alt_contact_designation', 'alt_contact_number', 'alt_phone', 'city', 'state', 'pincode', 'country', 'branch_id', 'zone_id', 'industry_id'].forEach(col => {
+                ['phone', 'contact_number', 'email', 'area', 'google_maps_link', 'origin', 'is_cold', 'contact_title', 'contact_designation', 'contact_person', 'alt_contact_title', 'alt_contact_person', 'alt_contact_designation', 'alt_contact_number', 'alt_phone', 'city', 'state', 'pincode', 'country', 'branch_id', 'zone_id', 'industry_id'].forEach(col => {
                     if ((errLower.includes(`'${col.toLowerCase()}'`) || errLower.includes(`column '${col.toLowerCase()}'`)) && currentInsert[col] !== undefined) {
                         delete currentInsert[col];
                         pruned = true;

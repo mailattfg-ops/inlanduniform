@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const supabase = require('../config/supabase');
 
 const DOC_SECRET = process.env.DOC_VERIFY_SECRET || process.env.SUPABASE_KEY || 'uniform-system-secret-2024';
-const SUPPORTED_TYPES = ['quotation', 'order', 'proforma', 'invoice', 'challan', 'jobcard'];
+const SUPPORTED_TYPES = ['quotation', 'proforma', 'invoice', 'challan', 'jobcard'];
 
 function signDoc(docType, docId) {
   const payload = `${String(docType).toLowerCase()}:${String(docId)}`;
@@ -88,32 +88,34 @@ exports.verifyAndFetchDocument = async (req, res) => {
       return res.status(403).json({ error: 'Invalid or expired document verification signature.' });
     }
 
-    if (docType === 'order') {
-      const { data: order, error } = await supabase
-        .from('orders')
-        .select('*, branches(id, name, code, address, contact_number, email), quotations(*, organizations(*), quotation_items(*))')
-        .eq('id', docId)
-        .maybeSingle();
-      if (error || !order) return res.status(404).json({ error: 'Sales Order not found.' });
-
-      return res.json({
-        verified: true,
-        doc_type: 'order',
-        doc_no: order.order_no,
-        doc_date: order.order_date || order.created_at,
-        status: order.status || 'Active',
-        company: company || {},
-        document: order,
-        items: order.quotations?.quotation_items || [],
-      });
-    }
-
     if (docType === 'proforma' || docType === 'invoice') {
-      const { data: inv, error } = await supabase
+      let { data: inv, error } = await supabase
         .from('invoices')
         .select('*, invoice_items(*), organizations(*), orders(id, order_no, quotations(id, quotation_no, organizations(*)))')
         .eq('id', docId)
         .maybeSingle();
+
+      // Fallback for quote-derived proformas whose docId is the quotation ID
+      if ((!inv || error) && docType === 'proforma') {
+        const { data: quoteFallback } = await supabase
+          .from('quotations')
+          .select('*, organizations(*), quotation_items(*), branches(id, name, code, address, contact_number, email)')
+          .eq('id', docId)
+          .maybeSingle();
+        if (quoteFallback) {
+          return res.json({
+            verified: true,
+            doc_type: 'proforma',
+            doc_no: quoteFallback.proforma_no || quoteFallback.quotation_no,
+            doc_date: quoteFallback.quotation_date || quoteFallback.created_at,
+            status: quoteFallback.status || 'Proforma',
+            company: company || {},
+            document: quoteFallback,
+            items: quoteFallback.quotation_items || [],
+          });
+        }
+      }
+
       if (error || !inv) return res.status(404).json({ error: 'Invoice document not found.' });
 
       let fromBranch = null;
@@ -184,7 +186,7 @@ exports.verifyAndFetchDocument = async (req, res) => {
     if (docType === 'jobcard') {
       const { data: jc, error } = await supabase
         .from('job_cards')
-        .select('*, products(id, name, art_number), orders(id, order_no, delivery_date, quotations(quotation_no, organizations(name, address, contact_phone)))')
+        .select('*, products(id, name, art_number), orders(id, order_no, delivery_date, quotations(quotation_no, organizations(name, address, contact_number)))')
         .eq('id', docId)
         .maybeSingle();
       if (error || !jc) return res.status(404).json({ error: 'Job Card not found.' });

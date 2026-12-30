@@ -1,5 +1,6 @@
 const supabase = require('../config/supabase');
 const { logAction } = require('../utils/logger');
+const { invalidateBranchMarkupCache } = require('../utils/branchAccess');
 
 const defaultCompanyData = {
   id: 1,
@@ -47,31 +48,48 @@ exports.updateSettings = async (req, res) => {
     branch_name,
     ifsc_code,
     upi_id,
-    qr_image
+    qr_image,
+    branch_markup_percent
   } = req.body;
 
   try {
-    const { data, error } = await supabase
+    const payload = {
+      id: 1,
+      company_name,
+      address,
+      phone,
+      email,
+      website,
+      bank_name,
+      account_no,
+      branch_name,
+      ifsc_code,
+      upi_id,
+      qr_image,
+      updated_at: new Date().toISOString()
+    };
+    if (branch_markup_percent !== undefined && branch_markup_percent !== null && branch_markup_percent !== '') {
+      const pct = Number(branch_markup_percent);
+      if (Number.isFinite(pct) && pct >= 0) {
+        payload.branch_markup_percent = pct;
+      }
+    }
+
+    let { data, error } = await supabase
       .from('company_settings')
-      .upsert({
-        id: 1,
-        company_name,
-        address,
-        phone,
-        email,
-        website,
-        bank_name,
-        account_no,
-        branch_name,
-        ifsc_code,
-        upi_id,
-        qr_image,
-        updated_at: new Date().toISOString()
-      })
+      .upsert(payload)
       .select()
       .single();
 
+    if (error && String(error.message || '').toLowerCase().includes('branch_markup_percent')) {
+      delete payload.branch_markup_percent;
+      const retry = await supabase.from('company_settings').upsert(payload).select().single();
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (error) throw error;
+    invalidateBranchMarkupCache();
 
     try {
       if (req.user?.id) {

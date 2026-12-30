@@ -1,5 +1,5 @@
 const supabase = require('../config/supabase');
-const { isHqOrAdminUser, applyBranchPricingToRecord } = require('../utils/branchAccess');
+const { isHqOrAdminUser, applyBranchPricingToRecord, getBranchMarkupPercent } = require('../utils/branchAccess');
 const { columnsExcept, omitKeys, isColumnError } = require('../utils/columnsExcept');
 
 const parseMaterialsMetadata = (rawText) => {
@@ -468,9 +468,12 @@ exports.listProducts = async (req, res) => {
             };
         });
 
-        const isHq = await isHqOrAdminUser(req.user);
+        const [isHq, branchMarkupPercent] = await Promise.all([
+            isHqOrAdminUser(req.user),
+            getBranchMarkupPercent(),
+        ]);
         const pricedFormatted = (formatted || []).map((item) =>
-            applyBranchPricingToRecord(item, isHq, ['selling_price', 'base_price', 'cost_price', 'unit_price', 'price'])
+            applyBranchPricingToRecord(item, isHq, ['selling_price', 'base_price', 'cost_price', 'unit_price', 'price'], branchMarkupPercent)
         );
 
         // Live data directly from database! If table is blank, returns []

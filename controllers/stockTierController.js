@@ -1,5 +1,5 @@
 const supabase = require('../config/supabase');
-const { isHqOrAdminUser, applyBranchPricingToRecord, isFactoryUnit, assertWarehouseBranch, getHqWarehouseBranchId } = require('../utils/branchAccess');
+const { isHqOrAdminUser, applyBranchPricingToRecord, isFactoryUnit, assertWarehouseBranch, getHqWarehouseBranchId, getBranchMarkupPercent, invalidateBranchMarkupCache } = require('../utils/branchAccess');
 
 // Fabric and trim ids are UUIDs; Number(uuid) used to be NaN, which broke every Open-stock
 // lookup/insert for fabrics and trims. See utils/tierIds.js (id as text after migration
@@ -159,6 +159,7 @@ exports.getStockSummary = async (req, res) => {
     const prodPriceMap = new Map((prodPricesRes.data || []).map((p) => [Number(p.id), Number(p.selling_price || p.cost_price || 0)]));
     const prodNamePriceMap = new Map((prodPricesRes.data || []).map((p) => [String(p.name || '').trim().toLowerCase(), Number(p.selling_price || p.cost_price || 0)]));
 
+    const branchMarkupPercent = await getBranchMarkupPercent();
     const openStock = filteredOpen.map((row) => {
       let resolvedPrice = Number(row.unit_price || 0);
       const nm = String(row.item_name || '').trim().toLowerCase();
@@ -180,7 +181,8 @@ exports.getStockSummary = async (req, res) => {
           is_hq_location: Boolean(row.branches?.is_hq),
         },
         isHq,
-        ['unit_price']
+        ['unit_price'],
+        branchMarkupPercent
       );
     });
 
@@ -229,6 +231,7 @@ exports.getStockSummary = async (req, res) => {
     res.json({
       is_hq: isHq,
       user_branch_id: userBranchId,
+      branch_markup_percent: branchMarkupPercent,
       open_stock: openStock,
       reserved_stock: (resData || []).map((r) => ({
         ...r,
@@ -241,6 +244,40 @@ exports.getStockSummary = async (req, res) => {
     });
   } catch (err) {
     console.error('[StockTier] getStockSummary error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+/**
+ * PUT /api/stock-tiers/markup-percent
+ * Update global branch transfer / pricing markup % (HQ / Admin only).
+ */
+exports.updateBranchMarkupPercent = async (req, res) => {
+  try {
+    const isHq = await isHqOrAdminUser(req.user);
+    if (!isHq) {
+      return res.status(403).json({ error: 'Only HQ / Admin can update the branch markup percentage.' });
+    }
+    const pct = Number(req.body?.branch_markup_percent);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 500) {
+      return res.status(400).json({ error: 'branch_markup_percent must be a number between 0 and 500.' });
+    }
+    const rounded = Number(pct.toFixed(2));
+    const { error } = await supabase
+      .from('company_settings')
+      .update({ branch_markup_percent: rounded, updated_at: new Date().toISOString() })
+      .eq('id', 1);
+    if (error) {
+      if (String(error.message || '').toLowerCase().includes('branch_markup_percent')) {
+        return res.status(400).json({
+          error: 'Database column company_settings.branch_markup_percent is missing. Please run migration 20261230_branch_markup_percent.sql.',
+        });
+      }
+      throw error;
+    }
+    invalidateBranchMarkupCache();
+    res.json({ success: true, branch_markup_percent: rounded });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 };
@@ -574,16 +611,46 @@ exports.commitForOrderProforma = async (req, res) => {
  * Helper: Find matching inventory_balances row for a quotation item / order line.
  */
 async function findBalanceForOrderLine(branchId, item) {
-  const { data: rows } = await supabase
+  let { data: rows } = await supabase
     .from('inventory_balances')
     .select('*')
     .eq('branch_id', Number(branchId));
+  if (!rows || rows.length === 0) {
+    await syncExistingInventoryToOpenStock();
+    const retry = await supabase
+      .from('inventory_balances')
+      .select('*')
+      .eq('branch_id', Number(branchId));
+    rows = retry.data || [];
+  }
   if (!rows || rows.length === 0) return null;
 
-  const prodId = tierIdValue('product', item.product_id);
-  const fabId = tierIdValue('fabric', item.fabric_id);
-  const trimId = tierIdValue('trim', item.trim_id);
-  const itemName = String(item.item_description || item.product_name || item.description || '').trim().toLowerCase();
+  const sb = typeof item.size_breakdown === 'string'
+    ? (() => { try { return JSON.parse(item.size_breakdown); } catch { return {}; } })()
+    : (item.size_breakdown || {});
+
+  const prodId = tierIdValue('product', item.product_id || sb.product_id);
+  const fabId = tierIdValue('fabric', item.fabric_id || sb.fabric_id);
+  const trimId = tierIdValue('trim', item.trim_id || sb.trim_id);
+
+  const candidateNames = [
+    item.manual_item_name,
+    sb.product_name,
+    sb.manual_item_name,
+    sb.item_name,
+    sb.name,
+    item.products?.name,
+    item.item_name,
+    item.custom_item_name,
+    item.product_name,
+    item.item_description,
+    item.description,
+    item.specification,
+    item.sub_details,
+    sb.specification,
+  ]
+    .map((v) => String(v || '').trim().toLowerCase())
+    .filter(Boolean);
 
   if (prodId !== null) {
     const m = rows.find((r) => r.item_type === 'product' && sameId(r.product_id, prodId));
@@ -597,11 +664,24 @@ async function findBalanceForOrderLine(branchId, item) {
     const m = rows.find((r) => r.item_type === 'trim' && sameId(r.trim_id, trimId));
     if (m) return m;
   }
-  if (itemName) {
-    const m = rows.find((r) => sameName(r.item_name, itemName));
-    if (m) return m;
+  for (const cand of candidateNames) {
+    const exact = rows.find((r) => sameName(r.item_name, cand));
+    if (exact) return exact;
+    const tail = cand.includes(' - ') ? cand.split(' - ').pop().trim() : '';
+    if (tail) {
+      const tailMatch = rows.find((r) => sameName(r.item_name, tail));
+      if (tailMatch) return tailMatch;
+    }
   }
   return null;
+}
+
+async function fetchQuotationItemsForStock(quotationId) {
+  const { data, error } = await supabase
+    .from('quotation_items')
+    .select('*')
+    .eq('quotation_id', quotationId);
+  return error ? [] : (data || []);
 }
 
 /**
@@ -628,10 +708,7 @@ exports.reserveOrderStockInternal = async (orderId, branchId, performedBy = 'Sys
     if (!order || !order.quotation_id) return { reserved: 0 };
 
     const effBranchId = Number(branchId || order.branch_id || (await getHqWarehouseBranchId()) || 1);
-    const { data: qItems } = await supabase
-      .from('quotation_items')
-      .select('*')
-      .eq('quotation_id', order.quotation_id);
+    const qItems = await fetchQuotationItemsForStock(order.quotation_id);
 
     let reservedLines = 0;
     for (const item of qItems || []) {
@@ -765,10 +842,7 @@ exports.commitOrderStockInternal = async (orderId, proformaNo, branchId, perform
 
     // 2. For any quotation items not yet covered by reserved stock, commit directly from open_qty
     if (order.quotation_id) {
-      const { data: qItems } = await supabase
-        .from('quotation_items')
-        .select('*')
-        .eq('quotation_id', order.quotation_id);
+      const qItems = await fetchQuotationItemsForStock(order.quotation_id);
 
       for (const item of qItems || []) {
         const reqQty = Number(item.quantity || 0);

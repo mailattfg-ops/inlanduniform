@@ -9,6 +9,7 @@ router.get('/:id/share', quotationController.getSharePDF);
 
 // Email the proposal link to the customer (Brevo)
 router.post('/:id/send-email', authMiddleware, checkPermission(['dispatch_proposals', 'manage_quotations', 'branch_sales']), quotationController.sendProposalEmail);
+router.post('/:id/send-proposal', authMiddleware, checkPermission(['dispatch_proposals', 'manage_quotations', 'branch_sales']), quotationController.sendProposalEmail);
 router.post('/:id/share-link', authMiddleware, checkPermission(['dispatch_proposals', 'manage_quotations', 'branch_sales']), quotationController.getShareLink);
 
 // List quotations (anyone logged in can view)
@@ -64,6 +65,7 @@ router.put('/:id/submit-so-draft', authMiddleware, quotationController.submitSoT
 router.put('/:id/bm-approve-so', authMiddleware, quotationController.bmApproveSo);
 router.put('/:id/submit-so-corporate', authMiddleware, quotationController.submitSoToCorporate);
 router.put('/:id/corporate-approve-so', authMiddleware, quotationController.corporateApproveSo);
+router.put('/:id/corporate-review-so', authMiddleware, quotationController.corporateReviewSo);
 
 // Delete quotation (Restricted strictly to managers/admins)
 router.delete('/:id', authMiddleware, checkPermission(['manage_quotations']), quotationController.deleteQuotation);

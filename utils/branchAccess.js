@@ -1,6 +1,41 @@
 const supabase = require('../config/supabase');
 
-const BRANCH_MARKUP_MULTIPLIER = 1.12; // +12% markup for franchise/branch pricing
+const BRANCH_MARKUP_MULTIPLIER = 1.12; // default +12% markup for franchise/branch pricing
+const MARKUP_CACHE_TTL_MS = 30 * 1000;
+let cachedMarkupPercent = null;
+let cachedMarkupAt = 0;
+
+function invalidateBranchMarkupCache() {
+  cachedMarkupPercent = null;
+  cachedMarkupAt = 0;
+}
+
+async function getBranchMarkupPercent() {
+  const now = Date.now();
+  if (cachedMarkupPercent !== null && now - cachedMarkupAt < MARKUP_CACHE_TTL_MS) {
+    return cachedMarkupPercent;
+  }
+  try {
+    const { data, error } = await supabase
+      .from('company_settings')
+      .select('branch_markup_percent')
+      .eq('id', 1)
+      .maybeSingle();
+    if (!error && data && data.branch_markup_percent !== undefined && data.branch_markup_percent !== null) {
+      const pct = Number(data.branch_markup_percent);
+      if (Number.isFinite(pct) && pct >= 0) {
+        cachedMarkupPercent = pct;
+        cachedMarkupAt = now;
+        return pct;
+      }
+    }
+  } catch {
+    // fallback to default 12
+  }
+  cachedMarkupPercent = 12;
+  cachedMarkupAt = now;
+  return 12;
+}
 
 /**
  * Determine if the authenticated user has HQ / Admin / Corporate visibility.
@@ -64,20 +99,21 @@ async function resolveEffectiveBranchId(req, requestedBranchId) {
 }
 
 /**
- * Compute +12% branch price from HQ base price.
+ * Compute branch price from HQ base price using the configured markup % (default 12%).
  */
-function computeBranchPrice(basePrice) {
+function computeBranchPrice(basePrice, markupPercent = 12) {
   const n = Number(basePrice);
   if (!Number.isFinite(n) || n <= 0) return 0;
-  return Number((n * BRANCH_MARKUP_MULTIPLIER).toFixed(2));
+  const pct = Number.isFinite(Number(markupPercent)) && Number(markupPercent) >= 0 ? Number(markupPercent) : 12;
+  return Number((n * (1 + pct / 100)).toFixed(2));
 }
 
 /**
- * Apply +12% pricing rules to a product/item payload:
- * - HQ / Admin: returns both `hq_base_price` and `branch_price` (+12%)
- * - Branch user: replaces price fields with `branch_price` (+12%) and strips `hq_base_price`
+ * Apply branch markup pricing rules to a product/item payload:
+ * - HQ / Admin: returns both `hq_base_price` and `branch_price` (+markupPercent%)
+ * - Branch user: replaces price fields with `branch_price` (+markupPercent%) and strips `hq_base_price`
  */
-function applyBranchPricingToRecord(record, isHq, priceKeys = ['base_price', 'selling_price', 'unit_price', 'price', 'rate']) {
+function applyBranchPricingToRecord(record, isHq, priceKeys = ['base_price', 'selling_price', 'unit_price', 'price', 'rate'], markupPercent = 12) {
   if (!record || typeof record !== 'object') return record;
   const copy = { ...record };
 
@@ -91,7 +127,7 @@ function applyBranchPricingToRecord(record, isHq, priceKeys = ['base_price', 'se
   }
   if (rawBase === null) return copy;
 
-  const branchPrice = computeBranchPrice(rawBase);
+  const branchPrice = computeBranchPrice(rawBase, markupPercent);
 
   if (isHq) {
     copy.hq_base_price = rawBase;
@@ -157,6 +193,8 @@ async function getHqWarehouseBranchId() {
 
 module.exports = {
   BRANCH_MARKUP_MULTIPLIER,
+  getBranchMarkupPercent,
+  invalidateBranchMarkupCache,
   isHqOrAdminUser,
   resolveEffectiveBranchId,
   computeBranchPrice,

@@ -1794,9 +1794,12 @@ exports.createQuotation = async (req, res) => {
       const now = new Date();
       const dateStr = now.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
       const timeStr = now.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+      const isDraftQuote = (quote.status || 'Draft') === 'Draft';
       const activityText = isRevision
         ? `Revised Quotation #${quote.quotation_no || quote.id} generated following customer revision request (Value: ₹${Number(quote.final_quote_value || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}). Original Quotation: #${parentQuoteNo}.`
-        : `Proposal Sent: Quotation #${quote.quotation_no || quote.id} generated & sent (Value: ₹${quote.final_quote_value || 0}). Stage advanced to Proposal Sent.`;
+        : isDraftQuote
+          ? `Quotation Draft #${quote.quotation_no || quote.id} created (Value: ₹${quote.final_quote_value || 0}).`
+          : `Proposal Sent: Quotation #${quote.quotation_no || quote.id} generated & sent (Value: ₹${quote.final_quote_value || 0}). Stage advanced to Proposal Sent.`;
 
       await Promise.all(leads.map(async (l) => {
         const curRemarks = Array.isArray(l.remarks) ? [...l.remarks] : [];
@@ -2699,6 +2702,32 @@ exports.bmApproveAndSubmitToOps = async (req, res) => {
     }
 
     await notifyQuoteEvent(req, id, 'quote_bm_approved');
+    try {
+      let leadQ = supabase.from('leads').select('id, remarks').order('id', { ascending: false }).limit(5);
+      if (quotation.lead_id) leadQ = leadQ.eq('id', quotation.lead_id);
+      else if (quotation.organization_id) leadQ = leadQ.eq('organization_id', quotation.organization_id);
+      const { data: matchedLeads } = (quotation.lead_id || quotation.organization_id) ? await leadQ : { data: [] };
+      const dateStr = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+      const timeStr = new Date().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      for (const ml of matchedLeads || []) {
+        const curRemarks = Array.isArray(ml.remarks) ? [...ml.remarks] : [];
+        curRemarks.push({
+          date: dateStr,
+          time: timeStr,
+          text: `BM Approved Quotation #${quotation.quotation_no || id}${notes ? `: ${notes}` : ''}.`,
+          stage: 'Quotations',
+          response_type: 'positive',
+          author: {
+            name: req.user?.fullName || req.user?.email || 'Branch Manager',
+            designation: req.user?.designation || req.user?.role || 'Branch Manager',
+            department: req.user?.department || 'Management',
+          },
+        });
+        await supabase.from('leads').update({ remarks: curRemarks, updated_at: approvedAt }).eq('id', ml.id);
+      }
+    } catch (remErr) {
+      console.warn('[bmApprove] Lead remark warning:', remErr.message);
+    }
     res.json({
       success: true,
       message: `Quotation ${quotation.quotation_no} approved by Branch Manager. Ready for customer proposal.`,
@@ -2838,6 +2867,32 @@ exports.bmRejectQuotation = async (req, res) => {
     }
 
     await notifyQuoteEvent(req, id, 'quote_bm_returned');
+    try {
+      let leadQ = supabase.from('leads').select('id, remarks').order('id', { ascending: false }).limit(5);
+      if (quotation.lead_id) leadQ = leadQ.eq('id', quotation.lead_id);
+      else if (quotation.organization_id) leadQ = leadQ.eq('organization_id', quotation.organization_id);
+      const { data: matchedLeads } = (quotation.lead_id || quotation.organization_id) ? await leadQ : { data: [] };
+      const dateStr = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+      const timeStr = new Date().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      for (const ml of matchedLeads || []) {
+        const curRemarks = Array.isArray(ml.remarks) ? [...ml.remarks] : [];
+        curRemarks.push({
+          date: dateStr,
+          time: timeStr,
+          text: `BM Rejected Quotation #${quotation.quotation_no || id} to Draft: ${String(reason).trim()}`,
+          stage: 'Quotations',
+          response_type: 'negative',
+          author: {
+            name: req.user?.fullName || req.user?.email || 'Branch Manager',
+            designation: req.user?.designation || req.user?.role || 'Branch Manager',
+            department: req.user?.department || 'Management',
+          },
+        });
+        await supabase.from('leads').update({ remarks: curRemarks, updated_at: rejectedAt }).eq('id', ml.id);
+      }
+    } catch (remErr) {
+      console.warn('[bmReject] Lead remark warning:', remErr.message);
+    }
     res.json({
       success: true,
       message: `Quotation ${quotation.quotation_no} returned to Draft for revisions.`,
@@ -4996,6 +5051,77 @@ exports.corporateApproveSo = async (req, res) => {
   } catch (err) {
     console.error('[quotationController.corporateApproveSo] Error:', err);
     return res.status(500).json({ error: 'Internal server error during Corporate approval' });
+  }
+};
+
+// 5b. Corporate Review Action (Hold / Reject) on PENDING_CORP_APPROVAL deal
+exports.corporateReviewSo = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { action, reason } = req.body || {};
+    if (!['Hold', 'Reject'].includes(action)) {
+      return res.status(400).json({ error: 'Action must be Hold or Reject.' });
+    }
+    if (!reason || !String(reason).trim()) {
+      return res.status(400).json({ error: `A reason is required to ${action.toLowerCase()} this deal.` });
+    }
+
+    const { data: quotation, error: fetchErr } = await supabase
+      .from('quotations')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (fetchErr || !quotation) {
+      return res.status(404).json({ error: 'Quotation not found' });
+    }
+
+    const currentStage = quotation.metrics_summary?.so_deal_stage || 'NEW_DEALS';
+    if (currentStage !== 'PENDING_CORP_APPROVAL') {
+      return res.status(400).json({ error: 'This deal is not waiting for HQ approval.' });
+    }
+
+    const now = new Date().toISOString();
+    const existingMetrics = quotation.metrics_summary || {};
+    const nextStage = action === 'Hold' ? 'PENDING_CORP_APPROVAL' : 'SO_DRAFT';
+    const updatedMeta = {
+      ...(existingMetrics.so_deal_meta || {}),
+      corp_hold: action === 'Hold',
+      corp_hold_reason: action === 'Hold' ? String(reason).trim() : null,
+      corp_rejected: action === 'Reject',
+      corp_rejection_reason: action === 'Reject' ? String(reason).trim() : null,
+      corp_reviewed_at: now,
+      corp_reviewed_by: req.user?.id || null,
+      corp_reviewed_by_name: req.user?.fullName || req.user?.email || 'Corporate HQ'
+    };
+
+    const { data: updatedQuote, error: updateErr } = await supabase
+      .from('quotations')
+      .update({
+        metrics_summary: {
+          ...existingMetrics,
+          so_deal_stage: nextStage,
+          so_deal_meta: updatedMeta
+        },
+        updated_at: now
+      })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (updateErr) {
+      return res.status(500).json({ error: 'Failed to record Corporate review action' });
+    }
+
+    return res.json({
+      success: true,
+      message: action === 'Hold'
+        ? 'Deal placed on Hold by Corporate HQ.'
+        : 'Deal rejected by Corporate HQ and returned to SO Draft.',
+      data: updatedQuote
+    });
+  } catch (err) {
+    console.error('[quotationController.corporateReviewSo] Error:', err);
+    return res.status(500).json({ error: 'Internal server error during Corporate review' });
   }
 };
 

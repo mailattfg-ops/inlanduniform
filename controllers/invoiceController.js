@@ -172,7 +172,23 @@ async function generateUniqueProformaNumber(supabase, branch, date) {
         }
     }
 
-    const nextSeq = Math.max(parsed.seq, maxQtSeq + 1);
+    // Also scan existing PR- rows in invoices so concurrent/older PR numbers are never reused
+    const prBase = `PR${parsed.branchNo}-${parsed.yy}${parsed.mm}`;
+    let maxInvPrSeq = 0;
+    const { data: prRows } = await supabase
+        .from('invoices')
+        .select('invoice_number')
+        .ilike('invoice_number', `${prBase}%`);
+    for (const r of prRows || []) {
+        const rest = String(r.invoice_number || '').toUpperCase().slice(prBase.length);
+        const m = rest.match(/^(\d{2,})/);
+        if (m) {
+            const n = parseInt(m[1], 10);
+            if (!Number.isNaN(n) && n > maxInvPrSeq) maxInvPrSeq = n;
+        }
+    }
+
+    const nextSeq = Math.max(parsed.seq, maxQtSeq + 1, maxInvPrSeq + 1);
     return formatDocumentNumber({ prefix: 'PR', branchNo: parsed.branchNo, date, seq: nextSeq, rev: 1 });
 }
 
@@ -609,8 +625,11 @@ exports.createInvoiceFromOrder = async (req, res) => {
 
         if (qItems.length > 0) {
             invoiceItems = qItems.map((qi, idx) => {
-                const pType = qi.product_types?.name || qi.product_type_name || '';
-                const spec = qi.specification || qi.sub_details || qi.product_name || qi.name || '';
+                const sb = typeof qi.size_breakdown === 'string'
+                    ? (() => { try { return JSON.parse(qi.size_breakdown); } catch { return {}; } })()
+                    : (qi.size_breakdown || {});
+                const pType = qi.product_types?.name || qi.product_type_name || sb.product_type_name || '';
+                const spec = qi.manual_item_name || sb.product_name || sb.manual_item_name || sb.item_name || sb.name || qi.specification || qi.sub_details || qi.product_name || qi.item_name || qi.custom_item_name || qi.name || '';
                 const desc = (pType && spec) ? `${pType} - ${spec}` : (pType || spec || qi.item_description || `Order Item #${idx + 1}`);
 
                 return {

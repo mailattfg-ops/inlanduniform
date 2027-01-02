@@ -32,6 +32,17 @@ router.put(
   departmentController.reorderDepartments,
 );
 router.put(
+  "/assign-group",
+  checkPermission([
+    "manage_classes",
+    "school",
+    "manage_schools",
+    "manage_departments",
+    "manage_system",
+  ]),
+  departmentController.assignDepartmentGroup,
+);
+router.put(
   "/:id",
   checkPermission([
     "manage_classes",

@@ -130,8 +130,9 @@ function sanitizeExpectedCounts(rawCount, rawGenderCounts) {
 }
 
 exports.createDepartment = async (req, res) => {
-  const { orgId, name, division, grade, migration, expected_count, expected_gender_counts } = req.body;
+  const { orgId, name, division, grade, department_group, migration, expected_count, expected_gender_counts } = req.body;
   const counts = sanitizeExpectedCounts(expected_count, expected_gender_counts);
+  const cleanGroup = department_group && String(department_group).trim() ? String(department_group).trim() : null;
   try {
     let { data, error } = await supabase
       .from("departments")
@@ -141,6 +142,7 @@ exports.createDepartment = async (req, res) => {
           name,
           section: division,
           grade: grade || null,
+          department_group: cleanGroup,
           expected_count: counts.expected_count,
           expected_gender_counts: counts.expected_gender_counts,
         },
@@ -148,7 +150,7 @@ exports.createDepartment = async (req, res) => {
       .select()
       .single();
 
-    if (error && (error.code === "42703" || String(error.message || "").includes("expected_"))) {
+    if (error && (error.code === "42703" || String(error.message || "").includes("expected_") || String(error.message || "").includes("department_group"))) {
       const fallback = await supabase
         .from("departments")
         .insert([
@@ -230,15 +232,19 @@ exports.createDepartment = async (req, res) => {
 
 exports.updateDepartment = async (req, res) => {
   const { id } = req.params;
-  const { orgId, name, division, grade, expected_count, expected_gender_counts } = req.body;
+  const { orgId, name, division, grade, department_group, expected_count, expected_gender_counts } = req.body;
   const hasCountFields = expected_count !== undefined || expected_gender_counts !== undefined;
   const counts = sanitizeExpectedCounts(expected_count, expected_gender_counts);
+  const cleanGroup = department_group !== undefined
+    ? (department_group && String(department_group).trim() ? String(department_group).trim() : null)
+    : undefined;
   try {
     const updatePayload = {
       ...(orgId !== undefined ? { organization_id: orgId } : {}),
       ...(name !== undefined ? { name } : {}),
       ...(division !== undefined ? { section: division } : {}),
       ...(grade !== undefined ? { grade: grade || null } : {}),
+      ...(cleanGroup !== undefined ? { department_group: cleanGroup } : {}),
       ...(hasCountFields
         ? {
             expected_count: counts.expected_count,
@@ -253,7 +259,7 @@ exports.updateDepartment = async (req, res) => {
       .select()
       .single();
 
-    if (error && (error.code === "42703" || String(error.message || "").includes("expected_"))) {
+    if (error && (error.code === "42703" || String(error.message || "").includes("expected_") || String(error.message || "").includes("department_group"))) {
       const fallbackPayload = {
         ...(orgId !== undefined ? { organization_id: orgId } : {}),
         ...(name !== undefined ? { name } : {}),
@@ -292,6 +298,30 @@ exports.deleteDepartment = async (req, res) => {
   }
 };
 
+exports.assignDepartmentGroup = async (req, res) => {
+  try {
+    const { organization_id, department_ids, department_group } = req.body || {};
+    if (!Array.isArray(department_ids) || department_ids.length === 0) {
+      return res.status(400).json({ error: "Select at least one department." });
+    }
+    const cleanGroup = department_group && String(department_group).trim()
+      ? String(department_group).trim()
+      : null;
+
+    let q = supabase
+      .from("departments")
+      .update({ department_group: cleanGroup })
+      .in("id", department_ids);
+    if (organization_id) q = q.eq("organization_id", organization_id);
+    const { data, error } = await q.select();
+    if (error) throw error;
+
+    res.json({ success: true, data: data || [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
 exports.reorderDepartments = async (req, res) => {
   try {
     const { organization_id, ordered_ids } = req.body || {};
@@ -306,6 +336,30 @@ exports.reorderDepartments = async (req, res) => {
       if (error) throw error;
     }
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.assignDepartmentGroup = async (req, res) => {
+  try {
+    const { organization_id, department_ids, department_group } = req.body || {};
+    if (!Array.isArray(department_ids) || department_ids.length === 0) {
+      return res.status(400).json({ error: "Select at least one department." });
+    }
+    const cleanGroup = department_group && String(department_group).trim()
+      ? String(department_group).trim()
+      : null;
+
+    let q = supabase
+      .from("departments")
+      .update({ department_group: cleanGroup })
+      .in("id", department_ids);
+    if (organization_id) q = q.eq("organization_id", organization_id);
+    const { data, error } = await q.select();
+    if (error) throw error;
+
+    res.json({ success: true, data: data || [] });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
